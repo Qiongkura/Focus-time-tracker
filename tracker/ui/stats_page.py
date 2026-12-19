@@ -9,7 +9,7 @@ from importlib import import_module
 from tkinter import messagebox
 
 from .. import theme
-from ..utils import chart_unit, short_duration
+from ..utils import chart_unit, fmt_date, short_duration
 from ..widgets import RoundedCard
 from .filters import ExportButton
 from .page_banner import PageBanner
@@ -283,7 +283,7 @@ class StatsPageMixin:
         event.widget.delete("peak")
         event.widget.create_line(cx-theme.scale(9), baseline, cx+theme.scale(9), baseline,
                                  fill=theme.ACCENT, width=theme.scale(3), capstyle="round", tags="peak")
-        label = dates[index].strftime("%m 月 %d 日") if dates else f"{index:02}:00 – {index+1:02}:00"
+        label = fmt_date(dates[index]) if dates else f"{index:02}:00 – {index+1:02}:00"
         tip.show(label, buckets, index, ax, event.widget.winfo_width())
 
     def _on_stats_canvas_map(self, _event=None):

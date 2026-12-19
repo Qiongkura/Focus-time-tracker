@@ -1,7 +1,8 @@
-"""通用工具：时长格式化。"""
+"""站点清洗、日期与时长格式化。"""
 from __future__ import annotations
 
 import re
+from datetime import date
 
 _ZERO_WIDTH = "".join(chr(c) for c in (0x200B, 0x200C, 0x200D, 0xFEFF))
 # 多标签窗口标题：从“和另外 N 个页面”开始全部去掉（N 不同不应算不同网站）
@@ -41,6 +42,12 @@ def normalize_site_key(text: str) -> str:
     if t.startswith("www."):
         t = t[4:]
     return t.strip(" .-_")
+
+
+def fmt_date(value: date, *, include_year: bool = False) -> str:
+    """直接格式化数字，避免英文 Windows 的 strftime 无法编码中文。"""
+    month_day = f"{value.month:02d} 月 {value.day:02d} 日"
+    return f"{value.year:04d} 年 {month_day}" if include_year else month_day
 
 
 def fmt_duration(seconds: float) -> str:

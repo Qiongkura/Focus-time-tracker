@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw, ImageTk
 
 from .. import theme
 from ..icons import draw_icon
-from ..utils import chart_unit
+from ..utils import chart_unit, fmt_date
 from ..widgets import RoundedButton, rounded_polygon
 from .common import short_duration
 from .periods import WEEKDAYS
@@ -235,7 +235,7 @@ class UsageOverview(tk.Canvas):
 
     def _range(self, index):
         if self._weekly:
-            return f"周{WEEKDAYS[index]}  {(self._start + timedelta(days=index)):%m 月 %d 日}"
+            return f"周{WEEKDAYS[index]}  {fmt_date(self._start + timedelta(days=index))}"
         return f"{index:02}:00 – {index + 1:02}:00"
 
     def _hit(self, event):

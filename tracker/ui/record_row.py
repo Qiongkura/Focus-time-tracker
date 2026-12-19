@@ -5,6 +5,7 @@ import tkinter as tk
 
 from .. import theme
 from ..icons import draw_icon
+from ..utils import fmt_date
 from ..widgets import ScrollArea, draw_identity, rounded_polygon
 from .common import fit_text, short_duration
 
@@ -86,7 +87,7 @@ class RecordRow(tk.Canvas):
                   theme.ACCENT if self._expanded else theme.SUB, size=14, tags="ink")
         self.create_text(s(29), s(18), text=f"{hour:%H}:00 – {hour.hour + 1:02}:00", anchor="w",
                          font=theme.number(9, False), fill=theme.TEXT, tags="ink")
-        self.create_text(s(29), s(39), text=hour.strftime("%m 月 %d 日") if self._week else count,
+        self.create_text(s(29), s(39), text=fmt_date(hour) if self._week else count,
                          anchor="w", font=theme.font(8), fill=theme.SUB, tags="ink")
         self.create_text(name_x, s(18), text=fit_text(self, self._name, theme.font(10, True), limit),
                          anchor="w", font=theme.font(10, True), fill=theme.TEXT, tags="ink")

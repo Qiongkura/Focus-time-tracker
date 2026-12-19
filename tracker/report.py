@@ -15,7 +15,7 @@ from matplotlib.ticker import MaxNLocator
 
 from . import theme
 from .db import UsageDB
-from .utils import chart_unit, ellipsize, short_duration
+from .utils import chart_unit, ellipsize, fmt_date, short_duration
 
 _CJK_FONTS = ("Microsoft YaHei", "SimHei", "PingFang SC", "Noto Sans CJK SC",
               "Source Han Sans SC", "WenQuanYi Micro Hei")
@@ -54,9 +54,9 @@ class _Report:
         self.start = start
         self.end = end
         self.hourly = hourly
-        date = end.strftime("%Y 年 %m 月 %d 日")
+        date = fmt_date(end, include_year=True)
         if not hourly:
-            date = f"{start:%Y 年 %m 月 %d 日}  –  {date}"
+            date = f"{fmt_date(start, include_year=True)}  –  {date}"
         self.text(38, 30, "FOCUS TIME     /     屏幕时间", 9, theme.ACCENT, bold=True)
         self.text(36, 68, "每日使用报告" if hourly else "使用趋势报告", 20, bold=True)
         self.text(1164, 62, date, 11, theme.TEXT, align="right")
@@ -153,7 +153,7 @@ class _Report:
         if any(values):
             peak = values.index(max(values))
             slot = (f"{peak:02}:00 – {peak+1:02}:00" if self.hourly else
-                    (self.start + timedelta(days=peak)).strftime("%m 月 %d 日"))
+                    fmt_date(self.start + timedelta(days=peak)))
             self.text(1138, 141, f"高峰   {slot}", 9, theme.SUB, align="right")
         self.stacks((591, 173, 544, 156), buckets, list(theme.CATEGORY_META),
                     [info[1] for info in theme.CATEGORY_META.values()], self.hourly)
