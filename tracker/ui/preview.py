@@ -18,7 +18,8 @@ class ForegroundPreviewWorker:
     保持独立调用与原有单元测试行为不变。
     """
 
-    def __init__(self, interval: float = 2.0):
+    def __init__(self, interval: float = 2.0, *, fetch_info=None):
+        self._fetch_info = fetch_info or get_foreground_info
         self._interval = max(0.5, float(interval))
         self._stop = threading.Event()
         self._active = threading.Event()
@@ -56,12 +57,11 @@ class ForegroundPreviewWorker:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            if not self._active.wait(timeout=0.5):
-                continue
+            self._active.wait()
             if self._stop.is_set():
                 break
             try:
-                info = get_foreground_info()
+                info = self._fetch_info()
             except Exception:  # noqa: BLE001 - 预览失败绝不能影响界面
                 info = None
             with self._lock:

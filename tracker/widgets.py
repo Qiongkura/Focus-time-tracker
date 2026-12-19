@@ -1,18 +1,21 @@
-"""macOS 浅色风格控件库 + 进程图标/友好名称读取（无第三方硬依赖）。"""
+"""桌面界面共用控件与 Windows 应用图标、名称读取。"""
 from __future__ import annotations
 
 import os
 import time
 import tkinter as tk
 import weakref
+from tkinter import ttk
 
 from . import theme
 from .config import resource_path
+from .icons import draw_icon
+from .processes import ProcessPaths
 
 try:  # Pillow（图标处理）
-    from PIL import Image, ImageDraw, ImageTk
+    from PIL import Image, ImageTk
 except Exception:  # pragma: no cover
-    Image = ImageDraw = ImageTk = None
+    Image = ImageTk = None
 
 
 def rounded_polygon(x1: float, y1: float, x2: float, y2: float, r: float) -> list:
@@ -38,16 +41,22 @@ def _darken(hex_color: str, factor: float) -> str:
 # --------------------------------------------------------------------------
 _NAME_CACHE: dict = {}
 _ICON_CACHE: dict = {}
-_EXE_CACHE: dict = {}
-_EXE_CACHE_TS = 0.0
-_DEFAULT_ICON = None
-_GLOBE_ICON = None
+_PROCESS_PATHS = ProcessPaths()
 _ICON_ROOT = None
-_LOGO_PATH = resource_path("assets", "logo.png")
+_LOGO_PATH = resource_path("assets", "horizon.png")
 _BRAND_LOGO_CACHE: dict = {}
 
 # 常见软件友好名称兜底（ProductName 缺失或与文件名相同时使用）
 _ALIASES = {
+    "taskmgr.exe": "任务管理器",
+    "systemsettings.exe": "Windows 设置",
+    "winword.exe": "Microsoft Word",
+    "powerpnt.exe": "Microsoft PowerPoint",
+    "excel.exe": "Microsoft Excel",
+    "outlook.exe": "Microsoft Outlook",
+    "ms-teams.exe": "Microsoft Teams",
+    "figma.exe": "Figma",
+    "notion.exe": "Notion",
     "douyin.exe": "抖音",
     "weixin.exe": "微信",
     "wechat.exe": "微信",
@@ -107,7 +116,7 @@ def get_exe_friendly_name(exe_path: str):
                     name = info[key]
                     break
     except Exception:
-        name = _friendly_name_ctypes(exe_path)
+        pass
     if not name:
         name = _friendly_name_ctypes(exe_path)
     name = (name or "").strip() or None
@@ -150,9 +159,8 @@ def _friendly_name_ctypes(exe_path: str):
             ptr, plen = query_ptr(sub)
             if not ptr:
                 return ""
-            # 某些 exe 的长度字段被截断，读到空字符为止
-            chunk = ctypes.string_at(ptr, 1024)
-            return chunk.decode("utf-16-le", "ignore").split("\x00")[0].strip()
+            # 只读取版本资源中属于该字段的字符，避免读取缓冲区末尾之外。
+            return ctypes.wstring_at(ptr, plen).partition("\x00")[0].strip()
 
         ptr, plen = query_ptr("\\VarFileInfo\\Translation")
         if ptr:
@@ -172,145 +180,68 @@ def _friendly_name_ctypes(exe_path: str):
     return None
 
 
-def _extract_icon_pywin32(exe_path: str, size: int):
-    try:
-        import win32gui
-        import win32ui
-        large, small = win32gui.ExtractIconEx(exe_path, 0)
-        hicons = list(large) + list(small)
-        if not hicons:
-            return None
-        try:
-            hicon = hicons[0]
-            w = h = max(48, size)  # 高分辨率提取再缩放，显示更清晰
-            hdc = win32gui.GetDC(0)
-            dc = win32ui.CreateDCFromHandle(hdc)
-            mem = dc.CreateCompatibleDC()
-            bmp = win32ui.CreateBitmap()
-            bmp.CreateCompatibleBitmap(dc, w, h)
-            old = mem.SelectObject(bmp)
-            mem.DrawIcon((0, 0), hicon)
-            bits = bmp.GetBitmapBits(True)
-            mem.SelectObject(old)
-            dc.DeleteDC()
-            win32gui.ReleaseDC(0, hdc)
-            img = Image.frombuffer("RGBA", (w, h), bits, "raw", "BGRA", 0, 1)
-            return img.resize((size, size), Image.LANCZOS)
-        finally:
-            for h in hicons:
-                try:
-                    win32gui.DestroyIcon(h)
-                except Exception:
-                    pass
-    except Exception:
-        return None
-
-
 def _extract_icon_ctypes(exe_path: str, size: int):
+    """用 32 位 DIB 保留透明通道。所有 GDI 句柄按指针宽度声明并配对释放。"""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes as wt
+
+    user = ctypes.WinDLL("user32")
+    gdi = ctypes.WinDLL("gdi32")
+    shell = ctypes.WinDLL("shell32")
+
+    class BitmapInfo(ctypes.Structure):
+        _fields_ = [("size", wt.DWORD), ("width", wt.LONG), ("height", wt.LONG),
+                    ("planes", wt.WORD), ("bits", wt.WORD), ("rest", wt.DWORD * 6),
+                    ("color", wt.DWORD)]
+
+    shell.ExtractIconExW.argtypes = [wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(wt.HICON),
+                                     ctypes.POINTER(wt.HICON), wt.UINT]
+    user.DestroyIcon.argtypes = [wt.HICON]
+    user.DrawIconEx.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, wt.HICON,
+                                ctypes.c_int, ctypes.c_int, wt.UINT, wt.HBRUSH, wt.UINT]
+    gdi.CreateCompatibleDC.argtypes = [wt.HDC]
+    gdi.CreateCompatibleDC.restype = wt.HDC
+    gdi.CreateDIBSection.argtypes = [wt.HDC, ctypes.POINTER(BitmapInfo), wt.UINT,
+                                     ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD]
+    gdi.CreateDIBSection.restype = wt.HBITMAP
+    gdi.SelectObject.argtypes = [wt.HDC, wt.HANDLE]
+    gdi.SelectObject.restype = wt.HANDLE
+    gdi.DeleteDC.argtypes = [wt.HDC]
+    gdi.DeleteObject.argtypes = [wt.HANDLE]
+
+    icon = wt.HICON()
+    if shell.ExtractIconExW(exe_path, 0, ctypes.byref(icon), None, 1) != 1 or not icon:
+        return None
+    dc = bmp = old = None
     try:
-        import ctypes
-        from ctypes import wintypes
-        user32 = ctypes.windll.user32
-        gdi32 = ctypes.windll.gdi32
-        shell32 = ctypes.windll.shell32
-
-        large = wintypes.HICON()
-        small = wintypes.HICON()
-        # ExtractIconExW 在 shell32.dll
-        shell32.ExtractIconExW.argtypes = [wintypes.LPCWSTR, ctypes.c_int,
-                                           ctypes.POINTER(wintypes.HICON),
-                                           ctypes.POINTER(wintypes.HICON), wintypes.UINT]
-        shell32.ExtractIconExW.restype = wintypes.UINT
-        count = shell32.ExtractIconExW(exe_path, 0, ctypes.byref(large),
-                                       ctypes.byref(small), 1)
-        if not count:
+        side = max(32, size)
+        info = BitmapInfo(40, side, -side, 1, 32)
+        data = ctypes.c_void_p()
+        dc = gdi.CreateCompatibleDC(None)
+        if not dc:
             return None
-        hicon = small.value or large.value
-        other = large.value if small.value else small.value
-        if not hicon:
+        bmp = gdi.CreateDIBSection(dc, ctypes.byref(info), 0, ctypes.byref(data), None, 0)
+        if not bmp or not data.value:
             return None
-        try:
-            w = h = max(48, size)  # 高分辨率提取再缩放，显示更清晰
-
-            class BI(ctypes.Structure):
-                _fields_ = [("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long),
-                            ("biHeight", ctypes.c_long), ("biPlanes", wintypes.WORD),
-                            ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
-                            ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", ctypes.c_long),
-                            ("biYPelsPerMeter", ctypes.c_long), ("biClrUsed", wintypes.DWORD),
-                            ("biClrImportant", wintypes.DWORD)]
-
-            bmi = BI()
-            bmi.biSize = ctypes.sizeof(BI)
-            bmi.biWidth = w
-            bmi.biHeight = -h  # top-down
-            bmi.biPlanes = 1
-            bmi.biBitCount = 32
-            bits = ctypes.c_void_p()
-            hbmp = gdi32.CreateDIBSection(None, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-            if not hbmp:
-                return None
-            hdc = user32.GetDC(None)
-            memdc = gdi32.CreateCompatibleDC(hdc)
-            old = gdi32.SelectObject(memdc, hbmp)
-            gdi32.PatBlt(memdc, 0, 0, w, h, 0x00000042)  # BLACKNESS
-            user32.DrawIconEx(memdc, 0, 0, hicon, w, h, 0, None, 3)  # DI_NORMAL
-            gdi32.SelectObject(memdc, old)
-            gdi32.DeleteDC(memdc)
-            user32.ReleaseDC(None, hdc)
-            data = ctypes.string_at(bits, w * h * 4)
-            gdi32.DeleteObject(hbmp)
-            img = Image.frombuffer("RGBA", (w, h), data, "raw", "BGRA", 0, 1)
+        old = gdi.SelectObject(dc, bmp)
+        if not old or not user.DrawIconEx(dc, 0, 0, icon, side, side, 0, None, 3):
+            return None
+        gdi.GdiFlush()
+        pixels = ctypes.string_at(data, side * side * 4)
+        img = Image.frombytes("RGBA", (side, side), pixels, "raw", "BGRA")
+        if img.getbbox():
             return img.resize((size, size), Image.LANCZOS)
-        finally:
-            user32.DestroyIcon(hicon)
-            if other:
-                user32.DestroyIcon(other)
-    except Exception:
         return None
-
-
-def _make_default_icon(size: int):
-    """默认软件占位图标：蓝色圆角方块 + 内嵌浅色方块。"""
-    if Image is None:
-        return None
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    s = size
-    d.rounded_rectangle([0, 0, s - 1, s - 1], radius=int(s * 0.28), fill=(0, 122, 255, 255))
-    pad = int(s * 0.28)
-    d.rounded_rectangle([pad, pad, s - 1 - pad, s - 1 - pad],
-                        radius=int(s * 0.10), fill=(255, 255, 255, 235))
-    return img
-
-
-def _make_globe_icon(size: int):
-    if Image is None:
-        return None
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    s = size
-    c = s // 2
-    r = int(s * 0.42)
-    d.ellipse([c - r, c - r, c + r, c + r], fill=(52, 199, 89, 255))
-    d.ellipse([c - r, c - r, c + r, c + r], outline=(255, 255, 255, 255), width=max(1, s // 14))
-    d.ellipse([c - r // 2, c - r, c + r // 2, c + r], outline=(255, 255, 255, 255), width=max(1, s // 14))
-    d.line([c - r, c, c + r, c], fill=(255, 255, 255, 255), width=max(1, s // 14))
-    return img
-
-
-def get_default_icon(size: int = 24):
-    global _DEFAULT_ICON
-    if _DEFAULT_ICON is None and Image is not None:
-        _DEFAULT_ICON = ImageTk.PhotoImage(_make_default_icon(size), master=_icon_tk())
-    return _DEFAULT_ICON
-
-
-def get_globe_icon(size: int = 24):
-    global _GLOBE_ICON
-    if _GLOBE_ICON is None and Image is not None:
-        _GLOBE_ICON = ImageTk.PhotoImage(_make_globe_icon(size), master=_icon_tk())
-    return _GLOBE_ICON
+    finally:
+        if old:
+            gdi.SelectObject(dc, old)
+        if bmp:
+            gdi.DeleteObject(bmp)
+        if dc:
+            gdi.DeleteDC(dc)
+        user.DestroyIcon(icon)
 
 
 def get_brand_logo(size: int = 38):
@@ -332,26 +263,21 @@ def get_brand_logo(size: int = 38):
 
 
 def get_exe_icon(exe_path: str, size: int = 24):
-    """返回 exe 内嵌图标（24x24 PhotoImage），失败返回默认图标。"""
+    """按实际像素缓存，缺少图标时由 IdentityIcon 显示名称缩写。"""
     if not exe_path or Image is None:
-        return get_default_icon(size)
+        return None
     key = (exe_path, size)
-    if key in _ICON_CACHE:
-        return _ICON_CACHE[key]
-    img = _extract_icon_pywin32(exe_path, size)
-    if img is None:
-        img = _extract_icon_ctypes(exe_path, size)
-    if img is None:
-        img = _make_default_icon(size)
-    photo = ImageTk.PhotoImage(img, master=_icon_tk())
-    _ICON_CACHE[key] = photo
-    return photo
+    if key not in _ICON_CACHE:
+        try:
+            img = _extract_icon_ctypes(exe_path, size)
+            photo = ImageTk.PhotoImage(img, master=_icon_tk()) if img else None
+        except (OSError, ValueError, tk.TclError):
+            photo = None
+        _ICON_CACHE[key] = photo
+    return _ICON_CACHE[key]
 
 
 def clear_icon_caches():
-    global _DEFAULT_ICON, _GLOBE_ICON, _ICON_CACHE
-    _DEFAULT_ICON = None
-    _GLOBE_ICON = None
     _ICON_CACHE.clear()
     # 品牌 logo 也是 PhotoImage，同样绑在某个 Tk 解释器上。漏清这一项时，
     # 换一个 root（重建窗口 / 测试里反复建窗口）后会拿着上一个解释器的图片名
@@ -373,267 +299,259 @@ def set_icon_root(root):
 
 
 def get_display_name(process: str, exe_path: str) -> str:
-    """展示名称优先级：有意义的 exe 产品名 → 内置别名 → 原始进程名。"""
-    name = get_exe_friendly_name(exe_path) if exe_path else None
-    if name:
-        stem = os.path.splitext(os.path.basename(exe_path))[0].lower()
-        if name.strip().lower() != stem:
-            return name
+    """内置名称优先，避免多个 Windows 组件显示相同的系统产品名。"""
     alias = _ALIASES.get((process or "").lower())
     if alias:
         return alias
-    return name or (process or "")
+    name = get_exe_friendly_name(exe_path) if exe_path else None
+    if name and "windows operating system" not in name.lower().replace("®", ""):
+        return name
+    stem, extension = os.path.splitext(process or "")
+    return stem if stem and extension.lower() == ".exe" else process or "未知进程"
 
 
-def resolve_exe_path(process_name: str):
-    """按进程名找正在运行的 exe 完整路径（Toolhelp 快照，10 秒缓存）。"""
-    global _EXE_CACHE, _EXE_CACHE_TS
-    if not process_name:
-        return ""
-    now = time.time()
-    if now - _EXE_CACHE_TS > 10:
-        _EXE_CACHE = {}
-        _EXE_CACHE_TS = now
-    if process_name in _EXE_CACHE:
-        return _EXE_CACHE[process_name]
-    path = _resolve_exe_ctypes(process_name)
-    _EXE_CACHE[process_name] = path
-    return path
-
-
-def _resolve_exe_ctypes(process_name: str):
-    try:
-        import ctypes
-        from ctypes import wintypes
-        kernel32 = ctypes.windll.kernel32
-        TH32CS_SNAPPROCESS = 0x00000002
-
-        class PROCESSENTRY32W(ctypes.Structure):
-            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
-                        ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
-                        ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
-                        ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
-                        ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
-
-        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        if snap == -1:
-            return ""
-        try:
-            entry = PROCESSENTRY32W()
-            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            if not kernel32.Process32FirstW(snap, ctypes.byref(entry)):
-                return ""
-            target = process_name.lower()
-            while True:
-                if entry.szExeFile.lower() == target:
-                    return _query_path(entry.th32ProcessID)
-                if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
-                    break
-            return ""
-        finally:
-            kernel32.CloseHandle(snap)
-    except Exception:
-        return ""
-
-
-def _query_path(pid: int) -> str:
-    try:
-        import ctypes
-        from ctypes import wintypes
-        kernel32 = ctypes.windll.kernel32
-        h = kernel32.OpenProcess(0x1000, False, int(pid))
-        if not h:
-            return ""
-        try:
-            buf = ctypes.create_unicode_buffer(1024)
-            size = wintypes.DWORD(len(buf))
-            if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-                return buf.value
-            return ""
-        finally:
-            kernel32.CloseHandle(h)
-    except Exception:
-        return ""
+def resolve_exe_path(process_name: str) -> str:
+    return _PROCESS_PATHS.resolve(process_name)
 
 
 # --------------------------------------------------------------------------
 # 基础控件
 # --------------------------------------------------------------------------
 class RoundedCard(tk.Canvas):
-    def __init__(self, master, radius: int = theme.CARD_RADIUS, fill: str = theme.CARD_BG,
-                 outline=None, bg: str | None = None, shadow: bool = True,
-                 hover: bool = True, **kw):
-        super().__init__(master, bg=bg or theme.BG, highlightthickness=0, bd=0, **kw)
+    """静态卡片的底色与细描边。嵌入的内容不受背景重绘影响。"""
+
+    def __init__(self, master, radius=theme.CARD_RADIUS, fill=theme.CARD_BG,
+                 outline=theme.BORDER, bg=theme.BG, **kw):
+        kw.setdefault("width", 1)
+        super().__init__(master, bg=bg, highlightthickness=0, bd=0, **kw)
         self._radius = theme.scale(radius)
         self._fill = fill
-        self._shadow = shadow
-        self._hover_enabled = hover
-        self._hover = False
-        self.bind("<Configure>", self._redraw, add="+")
-        self.bind("<Map>", lambda _e: self._redraw(), add="+")
-        if hover:
-            self.bind("<Enter>", lambda _e: self._set_hover(True), add="+")
-            self.bind("<Leave>", lambda _e: self._set_hover(False), add="+")
-
-    def set_fill(self, fill: str):
-        self._fill = fill
-        self._redraw()
-
-    def _set_hover(self, hover: bool):
-        if self._hover != hover:
-            self._hover = hover
-            self._redraw()
+        self._outline = outline
+        self.bind("<Configure>", self._redraw)
 
     def _redraw(self, _event=None):
-        self.delete("shape")
         w, h = self.winfo_width(), self.winfo_height()
         if w <= 4 or h <= 4:
             return
-        if self._hover and self._hover_enabled:
-            card = (0.5, 0.5, w - 0.5, h - 0.5)
-            layers = [(2, 7, w - 2, h - 1, theme.CARD_SHADOW_HOVER), (2, 4, w - 2, h - 3, "#E7E7E7")]
-        else:
-            card = (1.5, 1.5, w - 1.5, h - 1.5)
-            layers = [(3, 5, w - 3, h - 1, theme.CARD_SHADOW), (3, 3, w - 3, h - 3, "#EAEAEA")]
-        if self._shadow:
-            for x1, y1, x2, y2, color in layers:
-                pts = rounded_polygon(x1, y1, x2, y2, self._radius)
-                self.create_polygon(pts, smooth=True, fill=color, outline="", tags="shape")
-        pts = rounded_polygon(*card, self._radius)
-        self.create_polygon(pts, smooth=True, fill=self._fill, outline="", tags="shape")
+        self.delete("shape")
+        pts = rounded_polygon(1, 1, w - 2, h - 2, self._radius)
+        self.create_polygon(pts, smooth=True, fill=self._fill, outline=self._outline, tags="shape")
         self.tag_lower("shape")
 
 
-class NavButton(tk.Canvas):
-    def __init__(self, master, text: str, icon: str, command=None,
-                 width: int = 200, height: int = 38, bg: str = theme.SIDEBAR_BG):
-        super().__init__(master, bg=bg, highlightthickness=0, bd=0,
-                         width=theme.scale(width), height=theme.scale(height))
-        self._k = theme.scale(1.0)
-        self._text = text
-        self._icon = icon
-        self._command = command
-        self._selected = False
-        self._hover = False
-        self.bind("<Configure>", lambda _e: self._schedule_draw())
-        self.bind("<Map>", lambda _e: self._schedule_draw())
-        self.bind("<Button-1>", lambda _e: self._command() if self._command else None)
-        self.bind("<Enter>", lambda _e: self._set_hover(True))
-        self.bind("<Leave>", lambda _e: self._set_hover(False))
-        self._draw()
-
-    def set_selected(self, selected: bool):
-        self._selected = selected
-        self._draw()
-
-    def _set_hover(self, hover: bool):
-        self._hover = hover
-        self._draw()
-
-    def _schedule_draw(self):
-        try:
-            self.after_idle(self._draw)
-        except tk.TclError:
-            pass
-
-    def _draw(self):
-        self.delete("all")
-        w, h = self.winfo_width(), self.winfo_height()
-        k = self._k
-        if self._selected:
-            fill, fg = theme.ACCENT_LIGHT, theme.ACCENT
-        elif self._hover:
-            fill, fg = "#DEDEE4", theme.TEXT
-        else:
-            fill, fg = theme.SIDEBAR_BG, theme.SUB
-        pts = rounded_polygon(6 * k, 3 * k, w - 6 * k, h - 3 * k, 8 * k)
-        self.create_polygon(pts, smooth=True, fill=fill, outline="")
-        self.create_text(24 * k, h / 2, text=self._icon,
-                         font=("Segoe UI Emoji", 12), fill=fg)
-        self.create_text(36 * k, h / 2, text=self._text, anchor="w",
-                         font=theme.font(11), fill=fg)
-
-
 class RoundedButton(tk.Canvas):
-    def __init__(self, master, text: str, command=None, width: int = 110,
-                 height: int = 34, radius: int = theme.CONTROL_RADIUS,
-                 fill: str = theme.ACCENT, fg: str = "#FFFFFF", bg: str = theme.BG,
-                 font=None, hover: str | None = None, pressed: str | None = None,
-                 selectable: bool = False, selected: bool = False, **kw):
-        super().__init__(master, bg=bg, highlightthickness=0, bd=0,
-                         width=theme.scale(width), height=theme.scale(height), **kw)
+    """图文按钮，鼠标与键盘共用同一个触发路径。"""
+
+    def __init__(self, master, text: str, command=None, width=110, height=34,
+                 radius=theme.CONTROL_RADIUS, fill=theme.ACCENT, fg="#FFFFFF", bg=None,
+                 font=None, hover=None, pressed=None, icon=None, outline="", **kw):
+        super().__init__(master, bg=bg or master.cget("bg"), highlightthickness=0, bd=0,
+                         width=theme.scale(width), height=theme.scale(height),
+                         takefocus=True, cursor="hand2", **kw)
         self._text = text
         self._command = command
         self._radius = theme.scale(radius)
         self._fill = fill
         self._fg = fg
         self._font = font or theme.font(10)
-        self._hover_color = hover or _darken(fill, 0.05)
-        self._pressed_color = pressed or _darken(fill, 0.12)
-        self._selectable = selectable
-        self._selected = selected
-        self._hover = False
-        self._pressed = False
-        self.bind("<Configure>", lambda _e: self._schedule_draw())
-        self.bind("<Map>", lambda _e: self._schedule_draw())
-        self.bind("<Button-1>", self._press)
+        self._hover_color = hover or _darken(fill, 0.04)
+        self._pressed_color = pressed or _darken(fill, 0.09)
+        self._outline = outline
+        self._icon = icon
+        self._hover = self._pressed = self._focused = False
+        self._disabled = False
+        self.bind("<Configure>", self._draw)
+        self.bind("<Button-1>", lambda e: self._state("_pressed", True))
         self.bind("<ButtonRelease-1>", self._release)
-        self.bind("<Enter>", lambda _e: self._set_hover(True))
-        self.bind("<Leave>", lambda _e: self._set_hover(False))
-        self._draw()
+        self.bind("<Enter>", lambda e: self._state("_hover", True))
+        self.bind("<Leave>", lambda e: self._state("_hover", False))
+        self.bind("<FocusIn>", lambda e: self._state("_focused", True))
+        self.bind("<FocusOut>", lambda e: self._state("_focused", False))
+        for key in ("<Return>", "<space>"):
+            self.bind(key, lambda e: self.invoke())
 
-    def _press(self, _event):
-        self._pressed = True
-        self._draw()
-
-    def _release(self, event):
-        self._pressed = False
-        inside = 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height()
-        self._draw()
-        if inside:
-            if self._selectable:
-                self._selected = True
-                self._draw()
-            if self._command:
-                self._command()
-
-    def set_selected(self, selected: bool):
-        if self._selectable:
-            self._selected = selected
+    def _state(self, name, value):
+        if getattr(self, name) != value:
+            setattr(self, name, value)
             self._draw()
 
-    def set_text(self, text: str):
-        self._text = text
-        self._draw()
+    def _release(self, event):
+        pressed = self._pressed
+        self._state("_pressed", False)
+        if pressed and 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height():
+            self.invoke()
 
-    def _set_hover(self, hover: bool):
-        self._hover = hover
-        if not hover:
-            self._pressed = False
-        self._draw()
+    def invoke(self):
+        if not self._disabled and self._command:
+            self._command()
+        return "break"
 
-    def _schedule_draw(self):
-        try:
-            self.after_idle(self._draw)
-        except tk.TclError:
-            pass
+    def set_disabled(self, disabled):
+        if self._disabled != disabled:
+            self.configure(takefocus=not disabled, cursor="arrow" if disabled else "hand2")
+            self._state("_disabled", disabled)
 
-    def _draw(self):
+    def set_text(self, text):
+        self._state("_text", text)
+
+    def set_icon(self, icon):
+        self._state("_icon", icon)
+
+    def _colors(self):
+        if self._disabled:
+            return theme.SECONDARY_BG, theme.SUB
+        if self._pressed and self._hover:
+            return self._pressed_color, self._fg
+        return (self._hover_color if self._hover else self._fill), self._fg
+
+    def _draw(self, _event=None):
         self.delete("all")
         w, h = self.winfo_width(), self.winfo_height()
-        if self._selectable and not self._selected:
-            fill, fg = theme.SECONDARY_BG, theme.TEXT
-            hover, pressed = theme.SECONDARY_HOVER, theme.SECONDARY_PRESSED
-        else:
-            fill, fg = self._fill, self._fg
-            hover, pressed = self._hover_color, self._pressed_color
-        if self._pressed:
-            fill = pressed
-        elif self._hover:
-            fill = hover
-        pts = rounded_polygon(1, 1, w - 1, h - 1, self._radius)
-        self.create_polygon(pts, smooth=True, fill=fill, outline="")
-        self.create_text(w / 2, h / 2, text=self._text, font=self._font, fill=fg)
+        if w < 4 or h < 4:
+            return
+        fill, fg = self._colors()
+        pts = rounded_polygon(1, 1, w - 2, h - 2, self._radius)
+        self.create_polygon(pts, smooth=True, fill=fill, outline=self._outline)
+        self._draw_content(w, h, fg)
+        if self._focused:
+            pts = rounded_polygon(3, 3, w - 4, h - 4, self._radius)
+            self.create_polygon(pts, smooth=True, fill="", outline=fg, dash=(3, 2))
+
+    def _draw_content(self, w, h, fg):
+        if not self._icon:
+            self.create_text(w / 2, h / 2, text=self._text, font=self._font, fill=fg)
+            return
+        if not self._text:
+            draw_icon(self, w / 2, h / 2, self._icon, fg, 16)
+            return
+        text = self.create_text(w / 2 + theme.scale(11), h / 2,
+                                text=self._text, font=self._font, fill=fg)
+        draw_icon(self, self.bbox(text)[0] - theme.scale(13), h / 2, self._icon, fg, 16)
+
+
+class NavButton(RoundedButton):
+    def __init__(self, master, text, icon, command):
+        super().__init__(master, text, command=command, height=44, icon=icon,
+                         fill=theme.SIDEBAR_BG, fg=theme.SIDEBAR_TEXT, hover=theme.SIDEBAR_HOVER)
+        self._selected = False
+
+    def set_selected(self, selected):
+        self._state("_selected", selected)
+
+    def _colors(self):
+        return (theme.ACCENT_LIGHT, theme.ACCENT) if self._selected else super()._colors()
+
+    def _draw_content(self, w, h, fg):
+        draw_icon(self, theme.scale(25), h / 2, self._icon, fg, 20)
+        self.create_text(theme.scale(46), h / 2, text=self._text, anchor="w",
+                         font=theme.font(11, self._selected), fill=fg)
+
+
+class SegmentedControl(tk.Canvas):
+    """单选分段控件。方向键移动并选中，set 只同步状态，不重复触发回调。"""
+
+    def __init__(self, master, values, selected, command, item_width=58, height=34):
+        self.values = tuple(values)
+        self._value = selected
+        self._command = command
+        self._focused = False
+        self._hover = None
+        super().__init__(master, bg=master.cget("bg"), highlightthickness=0, bd=0,
+                         width=theme.scale(len(values) * item_width + 6),
+                         height=theme.scale(height), cursor="hand2", takefocus=True)
+        self.bind("<Configure>", self._draw)
+        self.bind("<Button-1>", lambda e: self.select(self._hit(e.x)))
+        self.bind("<Motion>", lambda e: self._on_hover(self._hit(e.x)))
+        self.bind("<Leave>", lambda e: self._on_hover(None))
+        self.bind("<FocusIn>", lambda e: self._focus(True))
+        self.bind("<FocusOut>", lambda e: self._focus(False))
+        self.bind("<Left>", lambda e: self._move(-1))
+        self.bind("<Right>", lambda e: self._move(1))
+
+    def get(self):
+        return self._value
+
+    def set(self, value):
+        if self._value != value:
+            self._value = value
+            self._draw()
+
+    def select(self, value):
+        if self._value != value:
+            self.set(value)
+            self._command(value)
+
+    def _move(self, step):
+        index = self.values.index(self._value) if self._value in self.values else -step
+        self.select(self.values[(index + step) % len(self.values)])
+        return "break"
+
+    def _hit(self, x):
+        index = int(x * len(self.values) / max(1, self.winfo_width()))
+        return self.values[max(0, min(len(self.values) - 1, index))]
+
+    def _on_hover(self, value):
+        if value != self._hover:
+            self._hover = value
+            self._draw()
+
+    def _focus(self, focused):
+        self._focused = focused
+        self._draw()
+
+    def _draw(self, _event=None):
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 8 or h < 8:
+            return
+        self.delete("all")
+        s = theme.scale
+        self.create_polygon(rounded_polygon(1, 1, w-2, h-2, s(10)), smooth=True,
+                            fill=theme.SECONDARY_BG, outline=theme.ACCENT if self._focused else "")
+        step = (w - 2 * s(4)) / len(self.values)
+        for i, value in enumerate(self.values):
+            selected = value == self._value
+            x = s(4) + i * step
+            if selected or value == self._hover:
+                self.create_polygon(rounded_polygon(x, s(4), x + step, h - s(4), s(7)),
+                                    smooth=True, fill=theme.ACCENT if selected else theme.BG, outline="")
+            self.create_text(x + step / 2, h / 2, text=value,
+                             font=theme.font(10, selected), fill="#FFFFFF" if selected else theme.TEXT)
+
+
+_SWATCHES = (*theme.MINI_CARDS, ("#FFE9EF", "#BB3F68"), ("#E2F2FD", "#1971A6"),
+             ("#E8ECF3", "#455675"), ("#E8F7E6", "#357A32"))
+
+
+def draw_identity(canvas, x, y, size, name, image=None, **kw):
+    """优先显示本机应用图标。网站和已卸载的应用按名称生成本地缩写。"""
+    if image:
+        canvas.create_image(x, y, image=image, **kw)
+        return
+    label = name.strip().removeprefix("www.")
+    index = sum((i + 1) * ord(c) for i, c in enumerate(label.casefold()))
+    bg, fg = _SWATCHES[index % len(_SWATCHES)]
+    side = theme.scale(size)
+    r = side / 2
+    canvas.create_polygon(rounded_polygon(x-r, y-r, x+r, y+r, side * .3), smooth=True,
+                          fill=bg, outline="", **kw)
+    initial = next((c.upper()[:1] for c in label if c.isalnum()), "•")
+    canvas.create_text(x, y, text=initial, fill=fg, font=theme.font(round(size * .34), True), **kw)
+
+
+class IdentityIcon(tk.Canvas):
+    def __init__(self, master, size=32):
+        super().__init__(master, width=theme.scale(size), height=theme.scale(size),
+                         bg=master.cget("bg"), highlightthickness=0, bd=0)
+        self.size = size
+        self._key = None
+
+    def show(self, name, image=None):
+        if self._key == (name, image):
+            return
+        self._key = (name, image)
+        self.delete("all")
+        center = theme.scale(self.size) / 2
+        draw_identity(self, center, center, self.size, name, image)
 
 
 class ProgressBar(tk.Canvas):
@@ -650,7 +568,10 @@ class ProgressBar(tk.Canvas):
         self.bind("<Configure>", lambda _e: self._draw())
 
     def set(self, ratio: float):
-        self._ratio = max(0.0, min(1.0, ratio))
+        ratio = max(0.0, min(1.0, ratio))
+        if self._ratio == ratio:
+            return
+        self._ratio = ratio
         self._draw()
 
     def _draw(self):
@@ -661,27 +582,10 @@ class ProgressBar(tk.Canvas):
         r = min(self._radius, h / 2)
         pts = rounded_polygon(1, 1, w - 1, h - 1, r)
         self.create_polygon(pts, smooth=True, fill=self._track, outline="")
-        if self._ratio > 0.005:
+        if self._ratio > 0:
             fw = max(3.0, (w - 2) * self._ratio)
             fpts = rounded_polygon(1, 1, 1 + fw, h - 1, r)
             self.create_polygon(fpts, smooth=True, fill=self._fill, outline="")
-
-
-class ScrollableFrame(tk.Frame):
-    def __init__(self, master, bg: str = theme.BG, **kw):
-        super().__init__(master, bg=bg, **kw)
-        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
-        self.inner = tk.Frame(self.canvas, bg=bg)
-        self._win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
-        self.canvas.pack(side="left", fill="both", expand=True)
-        self.inner.bind("<Configure>", lambda _e: self.canvas.configure(
-            scrollregion=self.canvas.bbox("all")))
-        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfig(self._win, width=e.width))
-        self.canvas.bind("<MouseWheel>", self._on_wheel)
-        self.inner.bind("<MouseWheel>", self._on_wheel)
-
-    def _on_wheel(self, event):
-        self.canvas.yview_scroll(int(-event.delta / 120), "units")
 
 
 class ScrollArea(tk.Frame):
@@ -711,10 +615,8 @@ class ScrollArea(tk.Frame):
         self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
         self.inner = tk.Frame(self.canvas, bg=bg)
         self._win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
-        vsb = tk.Scrollbar(self, orient="vertical", command=self.canvas.yview,
-                           bg="#D9D9DE", troughcolor=bg, bd=0, highlightthickness=0, relief="flat")
-        hsb = tk.Scrollbar(self, orient="horizontal", command=self.canvas.xview,
-                           bg="#D9D9DE", troughcolor=bg, bd=0, highlightthickness=0, relief="flat")
+        vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        hsb = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
         self.canvas.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
         self.canvas.grid(row=0, column=0, sticky="nsew")
         vsb.grid(row=0, column=1, sticky="ns")
@@ -737,10 +639,13 @@ class ScrollArea(tk.Frame):
         self._debounce_timer = None          # _schedule_sync 的 80ms 防抖
         self.inner.bind("<Configure>", lambda _e: self._schedule_sync())
         self.canvas.bind("<Configure>", lambda e: self._resize_content(e.width))
-        self.canvas.bind("<MouseWheel>", self._on_wheel)
-        self.inner.bind("<MouseWheel>", self._on_wheel)
-        self.inner.bind("<Shift-MouseWheel>", self._on_shift_wheel)
-        self.canvas.bind("<Shift-MouseWheel>", self._on_shift_wheel)
+        # Tk 的鼠标事件不会从嵌套标签冒泡到父 Frame。每个窗口只注册一次，
+        # 从事件来源向上找到所属滚动区，避免切页时误滚动其他页面。
+        root = self.winfo_toplevel()
+        if not getattr(root, "_has_scroll_dispatch", False):
+            root.bind("<MouseWheel>", ScrollArea._dispatch_wheel, add="+")
+            root.bind("<FocusIn>", ScrollArea._reveal_focus, add="+")
+            root._has_scroll_dispatch = True
         # 重新映射（切页/取消最小化）时解除节流并同步一次滚动条，无需永久 400ms 空转轮询
         self.bind("<Map>", lambda _e: (self._reset_content_throttle(), self._schedule_sync()),
                   add="+")
@@ -916,11 +821,51 @@ class ScrollArea(tk.Frame):
         # 好几百毫秒才落位」）。下一次真正重排后限流会自然重新生效。
         self._last_content_apply = 0.0
 
-    def _on_wheel(self, event):
-        self.canvas.yview_scroll(int(-event.delta / 120), "units")
+    @staticmethod
+    def _owner(widget):
+        while isinstance(widget, tk.Misc):
+            if isinstance(widget, ScrollArea):
+                return widget
+            widget = widget.master
+        return None
 
-    def _on_shift_wheel(self, event):
-        self.canvas.xview_scroll(int(-event.delta / 120), "units")
+    @staticmethod
+    def _dispatch_wheel(event):
+        if isinstance(event.widget, (ttk.Combobox, ttk.Spinbox, ttk.Scrollbar)):
+            return
+        area = ScrollArea._owner(event.widget)
+        if area is None or not event.delta:
+            return
+        steps = -round(event.delta / 120) or (-1 if event.delta > 0 else 1)
+        if event.state & 1:
+            area.canvas.xview_scroll(steps, "units")
+        elif area._v_on:
+            area.canvas.yview_scroll(steps, "units")
+        return "break"
+
+    @staticmethod
+    def _reveal_focus(event):
+        ScrollArea.reveal(event.widget)
+
+    @staticmethod
+    def reveal(widget, *, resized=False):
+        """最少量滚动以显示目标控件，内容超出一屏时先显示开头。"""
+        area = ScrollArea._owner(widget)
+        if area is None or not widget.winfo_ismapped():
+            return
+        if resized:
+            area.refresh_scroll()
+        if not area._v_on:
+            return
+        height = area.inner.winfo_height()
+        y = widget.winfo_rooty() - area.inner.winfo_rooty()
+        h = widget.winfo_height()
+        top = area.canvas.canvasy(0)
+        visible = area.canvas.winfo_height()
+        if y < top or (resized and h >= visible):
+            area.canvas.yview_moveto(max(0, y - theme.scale(8)) / height)
+        elif h < visible and y + h > top + visible:
+            area.canvas.yview_moveto((y + h + theme.scale(8) - visible) / height)
 
 
 # 所有滚动容器的弱引用集合：窗口缩放停手后统一做一次精确重排
@@ -952,41 +897,38 @@ def stop_all_scroll_area_timers():
             area.stop_timers()
         except tk.TclError:
             pass
-class FlowFrame(tk.Frame):
-    """栅格流式布局：子控件按固定宽度自动换行。"""
 
-    def __init__(self, master, bg: str = theme.BG, item_width: int = 210,
-                 item_height: int = 92, gap: int = 12, **kw):
+
+class FlowFrame(tk.Frame):
+    """按可用宽度均分卡片，四项时从四列直接收为两列。"""
+
+    def __init__(self, master, bg=theme.BG, item_width=210, item_height=90, gap=12, **kw):
         super().__init__(master, bg=bg, **kw)
         self._item_width = theme.scale(item_width)
         self._item_height = theme.scale(item_height)
         self._gap = theme.scale(gap)
         self._children = []
+        self._columns = 0
         self.bind("<Configure>", self._relayout)
 
     def add(self, widget):
-        widget.pack_forget()
         self._children.append(widget)
+        widget.configure(width=1, height=self._item_height)
         self._relayout()
 
     def _relayout(self, _event=None):
-        avail = self.winfo_width()
-        if avail < 100:
-            max_cols = 1
-        else:
-            max_cols = int(max(1, (avail + self._gap) // (self._item_width + self._gap)))
-        for w in self._children:
-            w.grid_forget()
-        row = 0
-        col = 0
-        for w in self._children:
-            w.grid(row=row, column=col, padx=self._gap // 2, pady=self._gap // 2, sticky="nsew")
-            col += 1
-            if col >= max_cols:
-                col = 0
-                row += 1
-        # 只给实际有卡片的列配权重，避免空列把卡片挤窄导致内容被裁
-        for c in range(min(max_cols, len(self._children))):
-            self.grid_columnconfigure(c, weight=1, uniform="flow")
-        for r in range(row + (1 if col else 0)):
-            self.grid_rowconfigure(r, weight=0)
+        count = len(self._children)
+        fit = (self.winfo_width() + self._gap) // (self._item_width + self._gap)
+        columns = min(count, max(1, fit))
+        if count == 4 and columns == 3:
+            columns = 2
+        if columns == self._columns and all(w.winfo_manager() for w in self._children):
+            return
+        for col in range(max(self._columns, columns)):
+            self.grid_columnconfigure(col, weight=int(col < columns),
+                                      uniform="flow" if col < columns else "")
+        self._columns = columns
+        for i, child in enumerate(self._children):
+            row, col = divmod(i, columns)
+            child.grid(row=row, column=col, padx=self._gap // 2,
+                       pady=(self._gap if row else 0, 0), sticky="nsew")

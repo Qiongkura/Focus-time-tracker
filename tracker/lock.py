@@ -2,9 +2,8 @@
 
 设计要点：
 
-* **原子获取**：用 ``os.open(path, O_CREAT | O_EXCL)`` 一步完成“创建锁文件”，
-  由操作系统保证同一时刻只有一个调用者成功，彻底消除旧实现里
-  “先 exists() 检查、再 write_text() 写入”之间的竞态窗口。
+* **原子获取**：系统文件锁保护从校验、回收陈旧锁到写入 PID 的完整过程，
+  再通过 O_EXCL 创建记录，避免多个调用者先后删除对方刚写好的锁。
 * **fail-closed**：锁文件无法创建/读取时抛 :class:`LockError`，由调用方放弃
   本次采集，而不是放行。旧的 ``except Exception: return True`` 会在磁盘满、
   权限不足等情况下静默地让两个采集进程同时写库，属于最坏结果。
@@ -14,8 +13,11 @@
 """
 from __future__ import annotations
 
+import errno
 import os
 import time
+from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 
 from .config import project_root
@@ -29,8 +31,22 @@ class LockError(RuntimeError):
 _STILL_ACTIVE = 259
 
 
+@cache
+def _process_api():
+    import ctypes
+    from ctypes import wintypes
+
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    api.OpenProcess.restype = wintypes.HANDLE
+    api.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    api.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    api.CloseHandle.argtypes = (wintypes.HANDLE,)
+    return api
+
+
 def process_created_time(pid: int) -> tuple[bool, int]:
-    """返回 ``(进程是否存活, 进程创建时间[微秒, 1601 纪元])``。
+    """返回 ``(进程是否存活, 进程创建时间[100 纳秒, 1601 纪元])``。
 
     注意：``OpenProcess`` 对**刚退出但内核对象尚未回收**的进程同样会成功，
     只凭它判断存活会把已退出的采集进程误认成“还在跑”，进而让锁永远无法
@@ -43,14 +59,17 @@ def process_created_time(pid: int) -> tuple[bool, int]:
         import ctypes
         from ctypes import wintypes
 
-        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
-        if not handle:
+        if not 0 < pid <= 0xFFFFFFFF:
             return False, 0
+        api = _process_api()
+        handle = api.OpenProcess(0x1000, False, pid)
+        if not handle:
+            # ERROR_INVALID_PARAMETER 表示目标进程不存在。没有查询权限时不能判成死锁。
+            return ctypes.get_last_error() != 87, 0
         try:
             exit_code = wintypes.DWORD()
-            if not ctypes.windll.kernel32.GetExitCodeProcess(
-                    handle, ctypes.byref(exit_code)):
-                return False, 0
+            if not api.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return True, 0
             if exit_code.value != _STILL_ACTIVE:
                 return False, 0
 
@@ -58,13 +77,13 @@ def process_created_time(pid: int) -> tuple[bool, int]:
             et = wintypes.FILETIME()
             kt = wintypes.FILETIME()
             ut = wintypes.FILETIME()
-            if ctypes.windll.kernel32.GetProcessTimes(
+            if api.GetProcessTimes(
                     handle, ctypes.byref(ct), ctypes.byref(et),
                     ctypes.byref(kt), ctypes.byref(ut)):
                 return True, (ct.dwHighDateTime << 32) | ct.dwLowDateTime
             return True, 0
         finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            api.CloseHandle(handle)
     except Exception:  # noqa: BLE001 - 探测失败时保守认为存活
         return True, 0
 
@@ -86,6 +105,37 @@ class TrackingLock:
         self.stop_path = self.path.with_suffix(".stop")
         self._held = False
 
+    @contextmanager
+    def _transition(self):
+        """短时互斥。guard 文件始终保留，进程退出或关闭 fd 时系统自动解锁。"""
+        guard = self.path.with_suffix(".guard")
+        try:
+            guard.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(guard, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as exc:
+            raise LockError(f"无法打开采集互斥文件 {guard}：{exc}") from exc
+        try:
+            deadline = time.monotonic() + 1.0
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if (exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+                            or time.monotonic() >= deadline):
+                        raise LockError(f"无法独占采集互斥文件 {guard}：{exc}") from exc
+                    time.sleep(.005)
+            yield
+        finally:
+            os.close(fd)
+
     # ---------- 对外接口 ----------
 
     def acquire(self) -> bool:
@@ -94,11 +144,10 @@ class TrackingLock:
         :returns: ``True`` 表示本进程已持有；``False`` 表示已有存活进程持有。
         :raises LockError: 锁文件无法操作（调用方必须放弃采集）。
         """
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise LockError(f"无法创建锁目录 {self.path.parent}：{exc}") from exc
+        with self._transition():
+            return self._acquire_locked()
 
+    def _acquire_locked(self):
         payload = self._payload()
         for _ in range(self._MAX_ATTEMPTS):
             try:
@@ -132,6 +181,11 @@ class TrackingLock:
 
         :raises LockError: 锁文件存在但无法读取/删除。
         """
+        if self._held:
+            with self._transition():
+                self._release_locked()
+
+    def _release_locked(self):
         if not self.path.exists():
             self._held = False
             return
@@ -149,7 +203,7 @@ class TrackingLock:
             return  # 别人的锁，不动
 
         _alive, created = process_created_time(os.getpid())
-        if created_s and created_s.isdigit() and created and created != int(created_s):
+        if created_s and created_s != "0" and created_s.isdecimal() and created and created != int(created_s):
             return  # PID 被复用，这把锁已经不属于本进程
 
         try:
@@ -159,12 +213,23 @@ class TrackingLock:
         self.clear_stop()
         self._held = False
 
+    def discard_stale(self) -> bool:
+        """调用方先前观察到的锁可能刚被接管，删除前须在互斥区中重新校验。"""
+        with self._transition():
+            if self._holder_alive():
+                return False
+            return self._unlock_locked()
+
     def force_unlock(self) -> bool:
         """无条件清除锁文件（``python main.py unlock`` 用）。
 
         :returns: 是否确实删除了一个已存在的锁文件。
         :raises LockError: 锁文件存在但无法删除。
         """
+        with self._transition():
+            return self._unlock_locked()
+
+    def _unlock_locked(self):
         try:
             existed = self.path.exists()
             self.path.unlink(missing_ok=True)
@@ -195,18 +260,14 @@ class TrackingLock:
         :returns: 在 ``timeout`` 内采集进程是否已完全退出。
         """
         try:
-            if not self.holder_alive():
-                self.clear_stop()
-                if self.path.exists():
-                    self._remove_stale()
-                return True
-        except LockError:
-            return False
-
-        try:
-            self.stop_path.parent.mkdir(parents=True, exist_ok=True)
-            self.stop_path.write_text("stop", encoding="utf-8")
-        except OSError:
+            with self._transition():
+                if not self._holder_alive():
+                    self.clear_stop()
+                    if self.path.exists():
+                        self._remove_stale()
+                    return True
+                self.stop_path.write_text("stop", encoding="utf-8")
+        except (LockError, OSError):
             return False
 
         deadline = time.monotonic() + max(0.1, float(timeout))
@@ -231,7 +292,10 @@ class TrackingLock:
         供 GUI 展示「后台采集是否在跑」使用。注意不要用裸 ``OpenProcess``
         判断——刚退出但内核对象尚未回收的进程同样会让它成功返回句柄。
         """
-        return self._holder_alive()
+        if not self.path.exists():
+            return False
+        with self._transition():
+            return self._holder_alive()
 
     # ---------- 内部实现 ----------
 
@@ -249,7 +313,7 @@ class TrackingLock:
             raise LockError(f"无法读取锁文件 {self.path}：{exc}") from exc
 
         pid_s, _, created_s = content.partition("|")
-        if not pid_s.isdigit():
+        if not pid_s.isdecimal() or len(pid_s) > 10:
             return False  # 内容损坏，视为陈旧锁
 
         alive, created = process_created_time(int(pid_s))
@@ -257,9 +321,9 @@ class TrackingLock:
             return False
         if not created_s:
             return True  # 旧格式（无创建时间），只能凭 PID 判断
-        if not created_s.isdigit():
+        if not created_s.isdecimal() or len(created_s) > 20:
             return True  # 内容异常，保守认为存活
-        return created == int(created_s)
+        return not created or not int(created_s) or created == int(created_s)
 
     def _remove_stale(self) -> None:
         try:

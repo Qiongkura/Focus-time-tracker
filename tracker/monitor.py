@@ -15,15 +15,16 @@ from __future__ import annotations
 import ctypes
 import os
 import time
+from collections.abc import Collection
 from datetime import datetime
-from pathlib import Path
+from functools import partial
 
 from .browser import BROWSER_PROCESSES, resolve_site
 from .config import MIN_POLL_INTERVAL
 from .games import is_game
 from .overrides import override_for
+from .processes import process_path
 
-PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 SPECIAL_CLASSES = {"Progman": "桌面", "WorkerW": "桌面", "LockScreen": "锁屏"}
 
 if os.name == "nt":
@@ -50,13 +51,6 @@ if os.name == "nt":
     user32.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
     user32.GetLastInputInfo.restype = wintypes.BOOL
 
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.QueryFullProcessImageNameW.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
-    ]
-    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.GetTickCount.restype = wintypes.DWORD
 else:  # pragma: no cover - 允许非 Windows 环境导入纯逻辑组件做单测
     wintypes = None
@@ -80,24 +74,6 @@ def get_idle_seconds() -> float:
         return 0.0
 
 
-def _process_name_of(pid: int):
-    """根据 PID 返回 (进程名, 完整路径)。"""
-    if kernel32 is None or wintypes is None:
-        return "未知进程", ""
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not handle:
-        return "未知进程", ""
-    try:
-        buf = ctypes.create_unicode_buffer(1024)
-        size = wintypes.DWORD(len(buf))
-        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-            path = Path(buf.value)
-            return path.name, str(path)
-        return "未知进程", ""
-    finally:
-        kernel32.CloseHandle(handle)
-
-
 def _collect_window() -> dict | None:
     """Win32 采集原始前台窗口数据；无窗口时返回 None。测试可替换此函数。"""
     if os.name != "nt" or user32 is None or wintypes is None:
@@ -119,7 +95,8 @@ def _collect_window() -> dict | None:
     class_name = class_buf.value
 
     minimized = bool(user32.IsIconic(hwnd))
-    process, exe_path = _process_name_of(pid.value)
+    exe_path = process_path(pid.value)
+    process = os.path.basename(exe_path) or "未知进程"
 
     return {
         "hwnd": hwnd,
@@ -134,7 +111,7 @@ def _collect_window() -> dict | None:
 
 def classify_window(process: str = "", exe_path: str = "", title: str = "",
                     class_name: str = "", minimized: bool = False,
-                    hwnd: int = 0, pid: int = 0) -> dict:
+                    hwnd: int = 0, pid: int = 0, *, browser_site_tracking: bool = True) -> dict:
     """纯分类逻辑：系统（桌面/锁屏/最小化） > 手动覆盖 > 游戏（规则引擎） > 网站 > 应用。"""
     category = "应用"
     if class_name in SPECIAL_CLASSES:
@@ -146,13 +123,11 @@ def classify_window(process: str = "", exe_path: str = "", title: str = "",
     elif minimized:
         process, exe_path = "最小化", ""
         category = "系统"
-    elif override_for(process) == "游戏":
-        category = "游戏"
-    elif override_for(process) == "应用":
-        category = "应用"
+    elif override := override_for(process):
+        category = override
     elif is_game(exe_path, process, title):
         category = "游戏"
-    elif process.lower() in BROWSER_PROCESSES:
+    elif browser_site_tracking and process.lower() in BROWSER_PROCESSES:
         category = "网站"
     elif not process:
         process = "未知进程"
@@ -202,19 +177,21 @@ class WindowSampler:
         """返回原始窗口数据；无前台窗口时返回 None。"""
         return self._collect()
 
-    def info(self) -> dict | None:
-        """返回已分类的窗口信息；无前台窗口时返回 None。"""
+    def info(self, *, browser_site_tracking: bool = True,
+             exclude_processes: Collection[str] = ()) -> dict | None:
+        """在查询历史库之前应用网站开关和已规整为小写的排除列表。"""
         raw = self.sample()
         if raw is None:
             return None
-        return classify_window(**raw)
+        track_site = browser_site_tracking and raw["process"].strip().lower() not in exclude_processes
+        return classify_window(**raw, browser_site_tracking=track_site)
 
 
 _default_sampler = WindowSampler()
 
 
 class SessionWriter:
-    """把会话段写进数据库；时长不足 ``min_session`` 的段直接丢弃。"""
+    """短会话不记录，已经达到门槛并分段落盘的会话保留尾段。"""
 
     def __init__(self, db, min_session: float = 3.0):
         self.db = db
@@ -225,7 +202,7 @@ class SessionWriter:
         if session is None:
             return False
         duration = (end - session["start"]).total_seconds()
-        if duration < self.min_session:
+        if duration < self.min_session and not session.get("continued"):
             return False
         self.db.add_session(
             session["start"], end, session["process"], session["exe_path"],
@@ -244,7 +221,7 @@ class SessionAccumulator:
     def __init__(self, min_session: float = 3.0, checkpoint_seconds: float = 45.0,
                  max_gap_seconds: float | None = None):
         self.min_session = max(0.0, float(min_session))
-        self.checkpoint_seconds = float(checkpoint_seconds)
+        self.checkpoint_seconds = max(self.min_session, float(checkpoint_seconds))
         self.max_gap_seconds = (
             float(max_gap_seconds)
             if max_gap_seconds is not None and max_gap_seconds > 0
@@ -286,11 +263,8 @@ class SessionAccumulator:
             # 进程被强杀时最多丢 checkpoint_seconds 内的时长
             if (self.last_checkpoint is not None
                     and (now - self.last_checkpoint).total_seconds() >= self.checkpoint_seconds):
-                segment = self._segment(self.current, now, self.checkpoint_seconds * 0.5)
-                if segment:
-                    pending.append(segment)
-                self.current = dict(self.current)
-                self.current["start"] = now
+                pending.append((self.current, now))
+                self.current = {**self.current, "start": now, "continued": True}
                 self.last_checkpoint = now
             self.last_seen = now
             return pending
@@ -330,13 +304,6 @@ class SessionAccumulator:
         self.last_seen = None
         return segment
 
-    @staticmethod
-    def _segment(session: dict, end: datetime,
-                 min_duration: float) -> tuple[dict, datetime] | None:
-        if (end - session["start"]).total_seconds() < min_duration:
-            return None
-        return (session, end)
-
 
 class TrackingService:
     """编排「采样 → 分类 → 累积 → 落库」的主循环。"""
@@ -353,9 +320,8 @@ class TrackingService:
         self.stop_event = stop_event
         self._stop_check = stop_check
         self._idle_fn = idle_fn or get_idle_seconds
-        # fetch_info 可注入；默认走模块级 get_foreground_info，测试常替换它
-        self.fetch_info = fetch_info or get_foreground_info
         self.browser_site_tracking = bool(cfg.get("browser_site_tracking", True))
+        self.store_window_titles = bool(cfg.get("store_window_titles", True))
         self.accumulator = SessionAccumulator(
             min_session=min_session,
             checkpoint_seconds=checkpoint_seconds,
@@ -365,6 +331,11 @@ class TrackingService:
         # 进程名统一小写比较：Windows 返回 chrome.exe，而用户习惯按 Chrome.exe 配置
         self.exclude = {str(name).strip().lower()
                         for name in (cfg.get("exclude_processes") or [])}
+        self.fetch_info = fetch_info or partial(
+            get_foreground_info,
+            browser_site_tracking=self.browser_site_tracking,
+            exclude_processes=self.exclude,
+        )
 
     def run(self) -> None:
         """主循环；Ctrl+C、stop_event 或外部停止信号触发时优雅退出。"""
@@ -387,7 +358,7 @@ class TrackingService:
             info = self.fetch_info()
 
         if info is not None and not self.browser_site_tracking and info["category"] == "网站":
-            # 关闭网站细分后，浏览器按普通应用统计
+            # 外部注入的采样器可能已经给出网站信息，仍需按设置过滤。
             info = dict(info)
             info["category"] = "应用"
             info["site"] = ""
@@ -396,6 +367,12 @@ class TrackingService:
 
         if info is not None and (info["process"] or "").strip().lower() in self.exclude:
             info = None
+
+        if info is not None and not self.store_window_titles:
+            # 解析不到 URL 时，浏览器会用标题作为站点名，也必须一并移除。
+            info = {**info, "title": "", "site_title": ""}
+            if info["category"] == "网站" and not info.get("url"):
+                info["site"] = "网页"
 
         now = datetime.now()
         for session, end in self.accumulator.observe(info, now):
@@ -449,9 +426,11 @@ def _safe_print(text: str) -> None:
 
 # ---------- 兼容层（保持原有模块级接口） ----------
 
-def get_foreground_info():
-    """返回当前前台窗口信息（含分类与网站）；无窗口时返回 None。"""
-    return _default_sampler.info()
+def get_foreground_info(*, browser_site_tracking: bool = True,
+                        exclude_processes: Collection[str] = ()) -> dict | None:
+    """返回当前前台窗口信息；排除进程或关闭网站识别时不访问浏览器历史库。"""
+    return _default_sampler.info(browser_site_tracking=browser_site_tracking,
+                                 exclude_processes=exclude_processes)
 
 
 def _write_segment(db, current, now: datetime, min_session: float) -> None:

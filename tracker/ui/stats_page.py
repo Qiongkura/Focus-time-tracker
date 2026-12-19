@@ -1,17 +1,18 @@
-"""统计页：今日每小时使用 + 近 7 天趋势（matplotlib 懒加载）。
-
-从 ``tracker/app.py`` 拆出。这一页的所有方法只依赖宿主的
-``root`` / ``db`` / ``pages["stats"]`` / ``current_page``，以及本模块自己
-维护的 ``_stats_*`` 状态，因此整体搬迁不影响任何外部调用点。
-"""
+"""按所选日期绘制分时及多日分类趋势，首次访问时加载 Matplotlib。"""
 from __future__ import annotations
 
+import sys
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from importlib import import_module
 from tkinter import messagebox
 
 from .. import theme
-from ..widgets import RoundedButton
+from ..utils import chart_unit, short_duration
+from ..widgets import RoundedCard
+from .filters import ExportButton
+from .page_banner import PageBanner
 
 _ROUNDTOP_REGISTERED = False
 
@@ -82,28 +83,74 @@ def _ensure_roundtop_style():
     _ROUNDTOP_REGISTERED = True
 
 
+class ChartTip(RoundedCard):
+    """按图例顺序绘制分类时长。提示框只在指向的时段变化时重排。"""
+
+    def __init__(self, frame):
+        super().__init__(frame, radius=11, bg=theme.CARD_BG, fill="#282844", outline="")
+
+    def show(self, label, buckets, index, axis, plot_width):
+        s = theme.scale
+        bucket = buckets[index]
+        step = axis.bbox.width / len(buckets)
+        cx = axis.transData.transform((index, 0))[0]
+        self.delete("entry")
+        rows = [(name, color) for name, (_, color) in theme.CATEGORY_META.items() if bucket.get(name)]
+        w = s(192)
+        self.configure(width=w, height=s(45 + 21 * len(rows)))
+        self.create_text(s(13), s(18), text=label, anchor="w", font=theme.font(9),
+                         fill="#E4E4FA", tags="entry")
+        self.create_text(w-s(13), s(18), text=short_duration(sum(bucket.values())), anchor="e",
+                         font=theme.font(9, True), fill="white", tags=("entry", "total"))
+        self.create_line(s(13), s(34), w-s(13), s(34), fill="#45456A", tags="entry")
+        for i, (name, color) in enumerate(rows):
+            y = s(48 + 21*i)
+            self.create_oval(s(14), y-s(4), s(22), y+s(4), fill=color, outline="", tags="entry")
+            self.create_text(s(30), y, text=name, font=theme.font(9), anchor="w",
+                             fill="#E4E4FA", tags="entry")
+            self.create_text(w-s(13), y, text=short_duration(bucket[name]), anchor="e",
+                             font=theme.font(9), fill="white", tags="entry")
+        # 横向避开整列的点击区域。小窗口尽量靠上，留出底部时间刻度。
+        gap = step * .5 + s(7)
+        x = cx - gap - w if cx > plot_width / 2 else cx + gap
+        # 有大片空白时，优先放在那里，保留相邻时段的柱形供比较。
+        active = [i for i, values in enumerate(buckets) if values]
+        first = axis.transData.transform((active[0], 0))[0]
+        last = axis.transData.transform((active[-1], 0))[0]
+        if first - gap - w >= axis.bbox.x0:
+            x = first - gap - w
+        elif last + gap + w <= axis.bbox.x1:
+            x = last + gap
+        self.place(x=round(x+s(14)), rely=.48, anchor="w")
+        tk.Misc.tkraise(self)
+
+
 class StatsPageMixin:
     """统计页的构建、重绘调度、图片报告导出与两张图表绘制。"""
 
     def _build_stats(self):
         page = self.pages["stats"]
-        for w in page.winfo_children():
-            w.destroy()
-        page.configure(bg=theme.BG)
-
-        header = tk.Frame(page, bg=theme.BG)
-        header.pack(fill="x", padx=theme.scale(28), pady=(theme.scale(32), theme.scale(16)))
-        tk.Label(header, text="统计", font=theme.font(22, True), fg=theme.TEXT_TITLE,
-                 bg=theme.BG).pack(side="left")
-        RoundedButton(
-            header, text="导出报告图", width=96, height=30, radius=6,
-            font=theme.font(9), fill=theme.SECONDARY_BG, fg=theme.TEXT,
-            bg=theme.BG, command=self._export_stats_report,
-        ).pack(side="right")
-
+        s = theme.scale
+        header = self._page_header(page, "趋势统计", periods=True)
+        self._stats_export = ExportButton(header, "导出报告", self._export_stats_report)
+        self._stats_export.pack(side="right", padx=(0, s(8)))
+        self._stats_hint = tk.Label(header, text="悬停查看时长，点击柱形查看明细",
+                                    font=theme.font(9), fg=theme.SUB, bg=theme.BG)
+        header.bind("<Configure>", self._fit_stats_header, add="+")
+        self._stats_banner = PageBanner(page, self._scene, ("clock", "trend", "calendar"))
+        self._stats_banner.pack(fill="x", padx=s(theme.PAGE_MARGIN), pady=(0, s(theme.GAP)))
+        self._stats_banner.set_metrics((("屏幕时间", "—"), ("高峰时段", "—"), ("活跃日均", "—")))
         self.stats_container = tk.Frame(page, bg=theme.BG)
-        self.stats_container.pack(fill="both", expand=True, padx=theme.scale(24), pady=(0, theme.scale(24)))
-
+        self.stats_container.pack(fill="both", expand=True, padx=s(theme.PAGE_MARGIN),
+                                  pady=(0, s(20)))
+        self._stats_loading = tk.Label(self.stats_container, text="正在生成图表…", bg=theme.BG,
+                                       fg=theme.SUB, font=theme.font(10))
+        self._stats_loading.place(relx=.5, rely=.4, anchor="center")
+        self._stats_revision = None
+        self._stats_data = {}
+        self._stats_tips = {}
+        self._stats_hover = {}
+        self._stats_import = None
         self._stats_figs = None
         self._stats_canvases = []
         self._stats_frames = []
@@ -112,76 +159,139 @@ class StatsPageMixin:
         self._stats_redraw_timer = None
         self.stats_container.bind("<Configure>", self._stats_on_configure)
 
+    def _fit_stats_header(self, event):
+        if event.width >= theme.scale(838):
+            self._stats_hint.pack(side="left", padx=theme.scale(12))
+        else:
+            self._stats_hint.pack_forget()
+
     def _export_stats_report(self):
+        self._stats_export.set_disabled(True)
+        self.root.update_idletasks()
         try:
             from ..report import generate_today_chart, generate_week_chart
 
-            out_dir = getattr(self, "report_dir", self.db.db_path.parent)
+            now = datetime.now()
+            start, end = self._period_bounds(now)
+            out_dir = self.report_dir
             out_dir.mkdir(parents=True, exist_ok=True)
-            stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
-            p_today = out_dir / f"今日使用_{stamp}.png"
-            p_week = out_dir / f"近7天使用_{stamp}.png"
-            generate_today_chart(self.db, p_today)
-            generate_week_chart(self.db, p_week, days=7)
-            messagebox.showinfo(
-                "导出报告图",
-                f"已生成今日与近 7 天统计图：\n• {p_today}\n• {p_week}",
-            )
+            stamp = f"{now:%Y%m%d_%H%M%S_%f}"
+            if self.period == "本周":
+                days = (now.date() - start.date()).days + 1
+                paths = [generate_week_chart(self.db, out_dir / f"本周使用_{stamp}.png",
+                                             days=days, now=now)]
+            else:
+                cutoff = now if self.period == "今日" else end - timedelta(microseconds=1)
+                label = "今日" if self.period == "今日" else f"{start:%Y%m%d}"
+                paths = [
+                    generate_today_chart(self.db, out_dir / f"{label}使用_{stamp}.png", now=cutoff),
+                    generate_week_chart(self.db, out_dir / f"近7天使用_{stamp}.png", now=cutoff),
+                ]
+            messagebox.showinfo("报告已导出", "\n".join(str(path) for path in paths), parent=self.root)
         except Exception as exc:  # noqa: BLE001
             self._log_error("export_report", exc)
-            messagebox.showerror("导出失败", f"生成统计报告失败：{exc}")
+            messagebox.showerror("导出失败", f"未能生成完整报告。\n{exc}")
+        finally:
+            self._stats_export.set_disabled(False)
 
     def _stats_on_configure(self, event):
-        if getattr(self, "_closing", False) or self._stats_drawing or self.current_page != "stats":
-            return
-        container_w = event.width if event.width > 50 else None
-        if container_w is None:
-            return
-        old_w = self._stats_fixed_size[0] if self._stats_fixed_size else None
-        if old_w != container_w:
-            self._stats_fixed_size = None
-            if hasattr(self, "_stats_redraw_timer") and self._stats_redraw_timer:
-                self.root.after_cancel(self._stats_redraw_timer)
-            self._stats_redraw_timer = self.root.after(50, self._draw_stats)
+        if event.width > 50 and event.height > 50:
+            self._schedule_stats_draw(delay_ms=80)
 
-    def _schedule_stats_draw(self):
-        if getattr(self, "_closing", False) or self._stats_drawing:
+    def _schedule_stats_draw(self, delay_ms=0):
+        if self._closing or self._hidden_to_tray or self._stats_drawing or self.current_page != "stats":
             return
-        if self.current_page != "stats":
+        if self._stats_redraw_timer:
+            self.root.after_cancel(self._stats_redraw_timer)
+            self._stats_redraw_timer = None
+        if delay_ms:
+            self._stats_redraw_timer = self.root.after(delay_ms, self._draw_stats)
+        else:
+            self._draw_stats()
+
+    def _stats_key(self, now):
+        start, end = self._period_bounds(now)
+        first_day = start if self.period == "本周" else start - timedelta(days=6)
+        return self.period, self.db.period_revision(first_day, end)
+
+    def _refresh_stats_if_changed(self, now):
+        if self._stats_redraw_timer or self._stats_drawing:
             return
-        self._stats_fixed_size = None
-        self._draw_stats(force=True)
+        if self._stats_revision != self._stats_key(now):
+            self._schedule_stats_draw(delay_ms=60)
 
     def _ensure_stats_canvases(self):
         if self._stats_figs is None:
-            import matplotlib
-            matplotlib.use("TkAgg")
             from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
             from matplotlib.figure import Figure
 
             from ..report import setup_cjk_font
 
             setup_cjk_font()
-            self._stats_figs = [Figure(facecolor="#FFFFFF"), Figure(facecolor="#FFFFFF")]
-            self._stats_canvases = []
-            self._stats_frames = []
-            for fig in self._stats_figs:
-                frame = tk.Frame(self.stats_container, bg=theme.BG)
-                frame.pack(fill="both", pady=(0, theme.scale(16)))
+            figs = [Figure(facecolor="white", dpi=theme.scale(100)) for _ in range(2)]
+            for i, fig in enumerate(figs):
+                frame = RoundedCard(self.stats_container, height=1)
+                margin = theme.scale(theme.GAP // 2)
+                frame.place(relwidth=1, rely=i / 2, relheight=.5, y=margin * i, height=-margin)
                 canvas = FigureCanvasTkAgg(fig, master=frame)
-                tk_widget = canvas.get_tk_widget()
-                tk_widget.pack(anchor="nw")
-                tk_widget.bind("<Map>", self._on_stats_canvas_map)
+                widget = canvas.get_tk_widget()
+                widget.config(highlightthickness=0, bd=0, background=theme.CARD_BG)
+                widget.place(x=theme.scale(14), y=theme.scale(12))
+                widget.bind("<Map>", self._on_stats_canvas_map)
+                widget.bind("<Motion>", lambda e, f=fig: self._stats_point(e, f))
+                for event in ("<Leave>", "<Unmap>"):
+                    widget.bind(event, lambda e, f=fig: self._hide_chart_tip(f, e.widget))
+                widget.bind("<ButtonRelease-1>", lambda e, f=fig: self._stats_point(e, f, True))
+                self._stats_tips[fig] = ChartTip(frame)
                 self._stats_canvases.append(canvas)
                 self._stats_frames.append(frame)
+            self._stats_figs = figs
         return self._stats_figs, self._stats_canvases
+
+    def _hide_chart_tip(self, fig, widget):
+        if self._stats_hover.pop(fig, None) is not None:
+            self._stats_tips[fig].place_forget()
+            widget.delete("peak")
+            widget.config(cursor="")
+
+    def _stats_point(self, event, fig, open_record=False):
+        if self._stats_drawing or fig not in self._stats_data or not fig.axes:
+            return
+        buckets, dates = self._stats_data[fig]
+        ax = fig.axes[0]
+        tip = self._stats_tips[fig]
+        point = (event.x, event.widget.winfo_height() - event.y)
+        x = ax.transData.inverted().transform(point)[0]
+        index = round(x)
+        if not (ax.bbox.contains(*point) and 0 <= index < len(buckets) and buckets[index]):
+            self._hide_chart_tip(fig, event.widget)
+            return
+        if open_record:
+            self._hide_chart_tip(fig, event.widget)
+            if dates:
+                self._open_records(day=dates[index])
+            else:
+                self._open_records(hour=index)
+            return
+        if self._stats_hover.get(fig) == index:
+            return
+        self._stats_hover[fig] = index
+        event.widget.config(cursor="hand2")
+        # TkAgg 画布上只移动一个刻度，不为每次鼠标移动重新绘制整个图。
+        cx = ax.transData.transform((index, 0))[0]
+        baseline = event.widget.winfo_height() - ax.bbox.y0
+        event.widget.delete("peak")
+        event.widget.create_line(cx-theme.scale(9), baseline, cx+theme.scale(9), baseline,
+                                 fill=theme.ACCENT, width=theme.scale(3), capstyle="round", tags="peak")
+        label = dates[index].strftime("%m 月 %d 日") if dates else f"{index:02}:00 – {index+1:02}:00"
+        tip.show(label, buckets, index, ax, event.widget.winfo_width())
 
     def _on_stats_canvas_map(self, _event=None):
         """画布重新显示时（切页/重排），重新套用最近一次绘制的固定尺寸。"""
         if not self._stats_fixed_size:
             return
         fig_w, heights = self._stats_fixed_size
-        factor = theme.scale(1.0)
+        factor = theme.factor()
         for i, canvas in enumerate(self._stats_canvases):
             fig_h = max(int(120 * factor), heights[i])
             try:
@@ -189,189 +299,192 @@ class StatsPageMixin:
             except tk.TclError:
                 pass
 
-    def _draw_stats(self, force=False):
-        if getattr(self, "_closing", False) or self._stats_drawing:
+    def _chart_library_ready(self):
+        """只在首次访问时预加载绘图库。工作线程不接触 Tk、图表对象或数据库。"""
+        if self._stats_import is None:
+            if "matplotlib.figure" in sys.modules:
+                return True
+            worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chart-import")
+            self._stats_import = worker.submit(import_module, "matplotlib.figure")
+            worker.shutdown(wait=False)
+        if not self._stats_import.done():
+            self._stats_redraw_timer = self.root.after(35, self._draw_stats)
+            return False
+        self._stats_import.result()
+        self._stats_import = None
+        return True
+
+    def _draw_stats(self):
+        self._stats_redraw_timer = None
+        if self._closing or self._hidden_to_tray or self._stats_drawing or self.current_page != "stats":
+            return
+        if self.focus_view.visible:
             return
         self._stats_drawing = True
         try:
+            if not self._chart_library_ready():
+                return
+            self._stats_export.set_disabled(False)
             self._draw_stats_impl()
+        except Exception as exc:  # noqa: BLE001
+            self._log_error("statistics", exc)
+            self._stats_loading.config(text="无法生成图表，请检查数据目录中的日志")
+            self._stats_loading.place(relx=.5, rely=.5, anchor="center")
+            self._stats_loading.lift()
         finally:
             self._stats_drawing = False
 
     def _draw_stats_impl(self):
         figs, canvases = self._ensure_stats_canvases()
-        for _ in range(3):
-            try:
-                self.stats_container.update_idletasks()
-                self.root.update_idletasks()
-            except tk.TclError:
-                pass
-        factor = theme.scale(1.0)
-        container_w = self.stats_container.winfo_width()
-        root_w = self.root.winfo_width()
-        root_h = self.root.winfo_height()
-        if container_w <= 50:
-            container_w = int(root_w - theme.scale(theme.SIDEBAR_WIDTH) - theme.scale(48))
-        if root_w <= 100 or root_h <= 100:
+        # 尺寸直接来自可用空间。嵌套的 TkAgg 画布可能尚未映射，不以其初始 1×1 作依据。
+        fig_w = self.stats_container.winfo_width() - theme.scale(28)
+        total_h = self.stats_container.winfo_height()
+        margin = theme.scale(theme.GAP // 2) + theme.scale(24)
+        heights = ((total_h + 1) // 2 - margin, total_h // 2 - margin)
+        if fig_w < theme.scale(300) or min(heights) < theme.scale(100):
             return
-        fig_w = int(max(theme.scale(480), container_w - theme.scale(8)))
-        avail_h = int(root_h - theme.scale(96))
-        total_h = max(int(200 * factor), avail_h - 110)
-        heights = (int(total_h * 0.56), int(total_h * 0.42))
-        self._stats_fixed_size = (fig_w, heights)
-        for i, (fig, canvas) in enumerate(zip(figs, canvases, strict=False)):
-            fig_h = max(int(120 * factor), heights[i])
-            fig.set_size_inches(fig_w / 100.0, fig_h / 100.0)
-            tk_widget = canvas.get_tk_widget()
-            tk_widget.config(width=fig_w, height=fig_h)
-            tk_widget.update_idletasks()
-        self._draw_hourly(figs[0])
-        self._draw_week(figs[1])
+        now = datetime.now()
+        revision = self._stats_key(now)
+        size = (fig_w, heights)
+        if size == self._stats_fixed_size and self._stats_revision == revision:
+            return
+        self._stats_loading.place_forget()
+        self._stats_fixed_size = size
+        for fig, canvas, height in zip(figs, canvases, heights, strict=True):
+            self._hide_chart_tip(fig, canvas.get_tk_widget())
+            fig.set_size_inches(fig_w / fig.dpi, height / fig.dpi, forward=False)
+            canvas.get_tk_widget().config(width=fig_w, height=height)
+        self._draw_hourly(figs[0], now)
+        self._draw_week(figs[1], now)
+        self._update_stat_metrics(self._stats_data[figs[0]][0], self._stats_data[figs[1]][0])
         for canvas in canvases:
             canvas.draw_idle()
-            canvas.get_tk_widget().update_idletasks()
+        self._stats_revision = revision
+
+    def _update_stat_metrics(self, hours, days):
+        usage = [sum(bucket.values()) for bucket in hours]
+        total = sum(usage)
+        peak = usage.index(max(usage))
+        label = f"{peak:02}:00–{peak + 1:02}:00" if total else "—"
+        active = [seconds for bucket in days if (seconds := sum(bucket.values())) > 0]
+        average = short_duration(sum(active) / len(active)) if active else "—"
+        period = self.period if self.period in ("今日", "昨日", "本周") else "当日"
+        window = "本周" if self.period == "本周" else "近 7 天"
+        self._stats_banner.set_metrics(((f"{period}使用", short_duration(total)),
+                                        ("高峰时段", label), (f"{window}活跃日均", average)))
 
     def _hourly_usage(self, start, end):
-        if hasattr(self.db, "hourly_sessions_between"):
-            rows = self.db.hourly_sessions_between(start, end)
+        return self.db.hourly_usage_between(start, end)
+
+    def _draw_hourly(self, fig, now=None):
+        start, end = self._period_bounds(now or datetime.now())
+        self._draw_stacks(fig, self._hourly_usage(start, end))
+
+    def _draw_week(self, fig, now=None):
+        start, end = self._period_bounds(now or datetime.now())
+        first = start if self.period == "本周" else start - timedelta(days=6)
+        dates = [first.date() + timedelta(days=i) for i in range(7)]
+        daily = self.db.daily_categories_between(first, end)
+        buckets = [daily.get(day.isoformat(), {}) for day in dates]
+        self._draw_stacks(fig, buckets, dates)
+
+    def _draw_stacks(self, fig, buckets, dates=None):
+        """共用柱段、数值标注和平均线。标题与图例放在绘图区外，窄窗分两行。"""
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Rectangle
+        from matplotlib.ticker import MaxNLocator
+
+        if hasattr(self, "_stats_data"):
+            self._stats_data[fig] = (buckets, dates)
+        fig.clear()
+        ax = fig.add_subplot(111)
+        categories = ("应用", "网站", "游戏", "系统")
+        hourly = dates is None
+        unit, unit_name = chart_unit(buckets, hourly)
+        totals = [sum(bucket.get(cat, 0) for cat in categories) / unit for bucket in buckets]
+        maximum = max(totals)
+        active = sum(v > 0 for v in totals)
+
+        period = getattr(self, "period", "今日")
+        if hourly:
+            name = period if period in ("今日", "昨日", "本周") else "当日"
+            title = f"{name}分时"
+            ax.set_xticks(range(0, 24, 3))
+            ax.set_xticklabels([f"{h:02}:00" for h in range(0, 24, 3)])
         else:
-            rows = self.db.conn.execute(
-                "SELECT category, start_time, end_time FROM sessions "
-                "WHERE start_time >= ? AND start_time < ?",
-                (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
-            ).fetchall()
-        buckets = [dict() for _ in range(24)]
-        for cat, s, e in rows:
-            cur = datetime.fromisoformat(s)
-            stop = datetime.fromisoformat(e)
-            while cur < stop:
-                hour = cur.hour
-                nxt = (cur.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1))
-                seg_end = min(stop, nxt)
-                buckets[hour][cat] = buckets[hour].get(cat, 0.0) + (seg_end - cur).total_seconds()
-                cur = seg_end
-        return buckets
+            title = "本周分布" if period == "本周" else "近 7 天"
+            ax.set_xticks(range(len(dates)))
+            ax.set_xticklabels([day.strftime("%m/%d") for day in dates])
 
-    def _draw_hourly(self, fig):
-        fig.clear()
-        ax = fig.add_subplot(111)
-        fig.subplots_adjust(left=0.14, right=0.97, top=0.90, bottom=0.15)
-        now = datetime.now()
-        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        buckets = self._hourly_usage(day_start, now)
-        hours = list(range(24))
-        bottom = [0.0] * 24
-        segments = []
-        for cat in ("应用", "网站", "游戏", "系统"):
-            vals = [buckets[h].get(cat, 0.0) / 60.0 for h in hours]
-            for h, v in enumerate(vals):
-                if v > 0.01:
-                    segments.append({"h": h, "y0": bottom[h], "v": v,
-                                     "color": theme.CATEGORY_META[cat][1],
-                                     "top": False, "bottom": False})
-                    bottom[h] += v
-        first = {}
-        last = {}
-        for i, seg in enumerate(segments):
-            first.setdefault(seg["h"], i)
-            last[seg["h"]] = i
-        for i, seg in enumerate(segments):
-            seg["top"] = (last[seg["h"]] == i)
-            seg["bottom"] = (first[seg["h"]] == i)
-        for seg in segments:
-            self._add_bar_segment(ax, seg["h"], seg["y0"], 0.72, seg["v"],
-                                  seg["color"], top=seg["top"], bottom=seg["bottom"])
-        ax.set_xticks(list(range(0, 24, 3)))
-        ax.set_xticklabels([f"{h}时" for h in range(0, 24, 3)], fontsize=9, color=theme.SUB)
-        ax.set_xlim(-0.6, 23.6)
-        ax.set_ylabel("分钟", fontsize=10, color=theme.SUB)
-        ax.set_title(f"今日每小时使用 · 共 {sum(bottom):.0f} 分钟", fontsize=11, color=theme.TEXT_TITLE)
-        ax.tick_params(colors=theme.SUB)
-        from matplotlib.patches import Patch
-
-        handles = [Patch(facecolor=theme.CATEGORY_META[c][1], label=c)
-                   for c in ("应用", "网站", "游戏", "系统")]
-        ax.legend(handles=handles, ncol=4, fontsize=9, frameon=False)
-        ax.grid(axis="y", linestyle=":", color="#C8C8CC", alpha=0.15)
+        width, height = fig.get_size_inches()
+        narrow = width < 7.5
+        top_margin = .68 if narrow else .5
+        fig.subplots_adjust(left=min(.12, .46 / width), right=.982,
+                            top=1 - min(.45, top_margin / height),
+                            bottom=min(.26, .32 / height))
+        # 单位放入横排标题，避免在纵轴旁竖排中文。
+        fig.add_artist(Rectangle((.008, 1-.227/height), .04/width, .166/height,
+                                 transform=fig.transFigure, fc=theme.ACCENT, ec="none"))
+        fig.suptitle(title, x=.008+.14/width, y=1-.034/height, ha="left",
+                     fontsize=11.5, color=theme.TEXT_TITLE, fontweight="bold")
+        subtitle = f"（{unit_name}）"
+        if not hourly and period != "本周" and active:
+            subtitle += f"    合计 {short_duration(sum(totals)*unit)}"
+        fig.text(.008+(.74 if title == "近 7 天" else .82)/width, 1-.065/height, subtitle, ha="left", va="top",
+                 fontsize=9, color=theme.SUB)
+        ax.set_xlim(-0.55, len(buckets) - 0.45)
+        ax.set_ylim(0, maximum * (1.32 if height < 2 else 1.21) if maximum > 0 else 1)
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=3 if height < 2.6 else 4,
+                                               integer=maximum > 3, steps=(1, 2, 2.5, 5, 10)))
+        ax.tick_params(colors=theme.SUB, labelsize=8.5, length=0, pad=6)
+        ax.grid(axis="y", linestyle=(0, (3, 4)), color=theme.BORDER, linewidth=.7)
         ax.set_axisbelow(True)
-        max_total = max(bottom) if bottom else 0
-        for h, total in enumerate(bottom):
-            if total > 0.5:
-                ax.text(h, total + max_total * 0.02, f"{total:.0f}",
-                        ha="center", va="bottom", fontsize=8, color=theme.SUB)
-        ax.set_ylim(0, max_total * 1.16 + 2)
-        active_hours = sum(1 for v in bottom if v > 0.01)
-        avg = sum(bottom) / active_hours if active_hours else 0.0
-        if max_total > 0:
-            ax.axhline(avg, color="#FF9F0A", linestyle="--", linewidth=1.2, alpha=0.9)
-            ax.text(23.4, avg, f"活跃时段平均 {avg:.1f} 分", ha="right", va="bottom",
-                    fontsize=9, color="#FF9F0A")
+        for side, spine in ax.spines.items():
+            spine.set_visible(side == "bottom")
+            spine.set_color(theme.BORDER)
+        if dates:
+            for i, tick in enumerate(ax.get_xticklabels()):
+                if not buckets[i]:
+                    tick.set_color("#A3A5B7")
+                elif period != "本周" and i == len(dates)-1:
+                    tick.set_color(theme.ACCENT)
+                    tick.set_weight("bold")
 
-    def _draw_week(self, fig):
-        fig.clear()
-        ax = fig.add_subplot(111)
-        fig.subplots_adjust(left=0.14, right=0.97, top=0.86, bottom=0.18)
-        now = datetime.now()
-        week_start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=6)
-        days = 7
-        daily = self.db.daily_category_totals(days)
-        dates = [(week_start + timedelta(days=i)).strftime("%m-%d") for i in range(days)]
-        bottom = [0.0] * days
-        has_data = False
-        segments = []
-        for cat in ("应用", "网站", "游戏", "系统"):
-            vals = []
-            for i in range(days):
-                key = (week_start + timedelta(days=i)).strftime("%Y-%m-%d")
-                vals.append(daily.get(key, {}).get(cat, 0.0) / 3600)
-            if any(v > 0 for v in vals):
-                has_data = True
-            for i, v in enumerate(vals):
-                if v > 0.01:
-                    segments.append({"h": i, "y0": bottom[i], "v": v,
-                                     "color": theme.CATEGORY_META[cat][1],
-                                     "top": False, "bottom": False})
-                    bottom[i] += v
-        first = {}
-        last = {}
-        for i, seg in enumerate(segments):
-            first.setdefault(seg["h"], i)
-            last[seg["h"]] = i
-        for i, seg in enumerate(segments):
-            seg["top"] = (last[seg["h"]] == i)
-            seg["bottom"] = (first[seg["h"]] == i)
-        for seg in segments:
-            self._add_bar_segment(ax, seg["h"], seg["y0"], 0.58, seg["v"],
-                                  seg["color"], top=seg["top"], bottom=seg["bottom"])
-        if not has_data:
-            ax.text(0.5, 0.5, "暂无数据", ha="center", va="center",
-                    transform=ax.transAxes, color=theme.SUB)
-        ax.set_ylabel("小时", fontsize=10, color=theme.SUB)
-        ax.set_title("近 7 天使用趋势（按分类）", fontsize=11, color=theme.TEXT_TITLE)
-        ax.set_xticks(list(range(days)))
-        ax.set_xticklabels(dates, fontsize=9, color=theme.SUB)
-        ax.set_xlim(-0.5, days - 0.5)
-        ax.tick_params(colors=theme.SUB)
-        from matplotlib.patches import Patch
+        # 柱段圆角按像素换算，必须先设置坐标范围。
+        for x, bucket in enumerate(buckets):
+            values = [(cat, bucket[cat] / unit) for cat in categories if bucket.get(cat, 0) > 0]
+            bottom = 0.0
+            for i, (category, value) in enumerate(values):
+                self._add_bar_segment(ax, x, bottom, .57 if hourly else .44, value,
+                                      theme.CATEGORY_META[category][1],
+                                      top=i == len(values) - 1, bottom=i == 0, radius_px=fig.dpi * .06)
+                bottom += value
+            if totals[x] > 0 and not (narrow and hourly):
+                label = f"{totals[x]:.0f}" if hourly else f"{totals[x]:.1f}"
+                if float(label) == 0:
+                    label = "<1" if hourly else "<0.1"
+                ax.text(x, totals[x] + maximum * 0.02, label, ha="center", va="bottom",
+                        fontsize=8, color=theme.TEXT, bbox={"fc": "white", "ec": "none", "pad": 0.4})
 
-        handles = [Patch(facecolor=theme.CATEGORY_META[c][1], label=c)
-                   for c in ("应用", "网站", "游戏", "系统")]
-        ax.legend(handles=handles, ncol=4, fontsize=9, frameon=False)
-        ax.grid(axis="y", linestyle=":", color="#C8C8CC", alpha=0.15)
-        ax.set_axisbelow(True)
-        max_total = max(bottom) if bottom else 0
-        for i, total in enumerate(bottom):
-            if total > 0.05:
-                ax.text(i, total + max_total * 0.02, f"{total:.1f}",
-                        ha="center", va="bottom", fontsize=9, color=theme.SUB)
-        if max_total > 0:
-            ax.set_ylim(0, max_total * 1.16 + 0.3)
-        active_days = sum(1 for v in bottom if v > 0.01)
-        avg = sum(bottom) / active_days if active_days else 0.0
-        if max_total > 0:
-            ax.axhline(avg, color="#FF9F0A", linestyle="--", linewidth=1.2, alpha=0.9)
-            ax.text(6.4, avg, f"活跃天数平均 {avg:.1f} 小时", ha="right", va="bottom",
-                    fontsize=9, color="#FF9F0A")
+        handles = [Line2D([], [], marker="o", markersize=6.5, linestyle="none",
+                          color=theme.CATEGORY_META[c][1], label=c) for c in categories]
+        if active:
+            avg = sum(totals) / active
+            value = f"{avg:.1f}" if avg >= .05 else "<0.1"
+            label = f"{'时段' if hourly else '活跃日'}平均 {value} {unit_name}"
+            ax.axhline(avg, color="#877DBE", linestyle=(0, (4, 3)), linewidth=1.05)
+            handles.append(Line2D([], [], color="#877DBE", linestyle="--", label=label))
+        else:
+            ax.grid(False)
+            ax.set_yticks([])
+            hint = "该时段还没有使用记录" if hourly else "这几天还没有使用记录"
+            ax.text(.5, .5, hint, ha="center", va="center", fontsize=10,
+                    transform=ax.transAxes, color=theme.SUB,
+                    bbox={"boxstyle": "round,pad=.6", "fc": theme.BG, "ec": "none"})
+        legend_y = 1 - (.31 if narrow else .024) / height
+        fig.legend(handles=handles, loc="upper right", bbox_to_anchor=(0.98, legend_y),
+                   ncol=len(handles), fontsize=9, labelcolor=theme.TEXT, frameon=False,
+                   borderaxespad=0, borderpad=.2, handletextpad=.45, handlelength=1, columnspacing=1.3)
 
     def _add_bar_segment(self, ax, x, y0, width, height, color,
                          top=False, bottom=False, radius_px=5):
@@ -393,7 +506,7 @@ class StatsPageMixin:
             px_x = axes_w / max(1e-6, xlim[1] - xlim[0])
             px_y = axes_h / max(1e-6, ylim[1] - ylim[0])
             mutation_aspect = px_x / px_y
-            r_data = radius_px / max(1e-6, px_x)
+            r_data = min(radius_px / max(1e-6, px_x), width / 2, height / (2 * mutation_aspect))
         except Exception:  # noqa: BLE001
             mutation_aspect = 1.0
             r_data = radius_px

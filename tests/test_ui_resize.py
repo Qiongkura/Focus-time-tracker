@@ -211,6 +211,7 @@ def gui_app(tmp_path, monkeypatch):
     pytest.importorskip("matplotlib", reason="统计页需要 matplotlib")
     monkeypatch.setattr(app_module.ScreenTimeApp, "_spawn_background", lambda self: None)
     monkeypatch.setattr(app_module.ScreenTimeApp, "_setup_tray", lambda self: None)
+    monkeypatch.setattr(app_module.ScreenTimeApp, "_preview_window", lambda self: None)
 
     last_error = None
     app = None
@@ -228,13 +229,12 @@ def gui_app(tmp_path, monkeypatch):
     if app is None:  # pragma: no cover
         pytest.skip(f"无法创建 Tk 窗口：{last_error}")
     try:
+        # 使用已结束的完整一天，避免凌晨运行时没有可测的排行行。
+        app.set_period("昨日")
         yield app
     finally:
-        try:
-            app._preview.stop()
-            app.root.destroy()
-        except tk.TclError:
-            pass
+        app.shutdown()
+        app.db.close()
 
 
 def _settle(app, size=None, frames=12):
@@ -353,3 +353,23 @@ def test_all_pages_fit_at_min_window(gui_app):
             inner_w = area.inner.winfo_width()
             assert inner_w <= cw + 2, \
                 f"{page} 页内容({inner_w}) 比画布({cw}) 宽，右侧要横向滚动才看得见"
+
+
+@pytest.mark.parametrize("area,scale", [
+    ((0, 0, 3840, 2070), 1.5),
+    ((0, 0, 1366, 720), 1.5),
+    ((0, 56, 1280, 664), 1.25),
+    ((56, 0, 1864, 1080), 2),
+])
+def test_initial_window_fits_work_area(area, scale):
+    from tracker.ui.app_shell import initial_window
+
+    left, top, width, height = area
+    factor, w, h, x, y = initial_window(area, scale)
+    assert 0 < factor <= scale
+    assert w >= round(760 * factor) and h >= round(560 * factor)
+    assert left <= x and x + w + round(10 * scale) <= left + width
+    assert top <= y and y + h + round(40 * scale) <= top + height
+    if width >= 3000:
+        assert factor == scale
+        assert abs(x + w / 2 - (left + width / 2)) <= 1

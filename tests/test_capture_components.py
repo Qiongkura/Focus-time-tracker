@@ -180,6 +180,30 @@ def test_checkpoint_segments_do_not_overlap_or_lose_time():
     assert total == 36
 
 
+def test_checkpoint_keeps_short_tail_and_filters_next_short_session():
+    db = FakeDB()
+    acc = SessionAccumulator(min_session=3, checkpoint_seconds=45)
+    writer = SessionWriter(db, min_session=3)
+    _drain(acc, writer, _info(), 0)
+    _drain(acc, writer, _info(), 45)
+    _drain(acc, writer, _info("short.exe"), 47)
+    _flush(acc, writer, 48)
+    assert [(r["start"], r["end"]) for r in db.rows] == [
+        (_t(0), _t(45)), (_t(45), _t(47)),
+    ]
+
+
+def test_checkpoint_flush_after_sleep_keeps_only_observed_tail():
+    db = FakeDB()
+    acc = SessionAccumulator(min_session=3, checkpoint_seconds=10, max_gap_seconds=30)
+    writer = SessionWriter(db, min_session=3)
+    for t in (0, 10, 12):
+        _drain(acc, writer, _info(), t)
+    _flush(acc, writer, 3600)
+    assert db.rows[-1]["end"] == _t(12)
+    assert db.rows[-1]["start"] == _t(10)
+
+
 # ---------- 跨午夜 ----------
 
 def test_session_crossing_midnight_is_split_by_database(tmp_path):

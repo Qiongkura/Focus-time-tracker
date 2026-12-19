@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from tracker.config import load_config, project_root
-from tracker.db import UsageDB
+from tracker.db import UsageDB, restore_backup
 from tracker.lock import LockError, TrackingLock
 from tracker.monitor import get_foreground_info, run_tracking
 from tracker.privacy import UrlPolicy, apply_retention
@@ -32,7 +32,6 @@ def _setup_paths():
     data_dir = root / cfg["data_dir"]
     report_dir = root / cfg["report_dir"]
     data_dir.mkdir(parents=True, exist_ok=True)
-    report_dir.mkdir(parents=True, exist_ok=True)
     return root, cfg, data_dir / "usage.db", report_dir
 
 
@@ -85,8 +84,7 @@ def cmd_stop(args):
     lock = TrackingLock(cfg)
     try:
         if not lock.holder_alive():
-            if lock.path.exists():
-                lock.force_unlock()
+            if lock.path.exists() and lock.discard_stale():
                 print("未发现存活的采集进程，已顺带清理残留锁文件。")
             else:
                 print("当前没有正在运行的后台采集进程。")
@@ -102,7 +100,7 @@ def cmd_stop(args):
 
 
 def cmd_now(args):
-    info = get_foreground_info()
+    info = get_foreground_info(browser_site_tracking=False)
     if not info:
         print("未获取到前台窗口")
         return
@@ -148,8 +146,6 @@ def cmd_report(args):
 
 
 def cmd_dashboard(args):
-    import matplotlib
-    matplotlib.use("TkAgg")
     from tracker.app import run_app
 
     _, cfg, db_path, report_dir = _setup_paths()
@@ -229,6 +225,8 @@ def cmd_doctor(args):
         retention = cfg.get("retention_days", 0)
         policy = db.url_policy
         print(f"[隐私] 保留策略 {retention or '永久'}    "
+              f"窗口标题 {'保留' if cfg.get('store_window_titles', True) else '不保留'}    "
+              f"网站识别 {'开启' if cfg.get('browser_site_tracking', True) else '关闭'}    "
               f"完整 URL {'保留' if policy.store_full_url else '只存域名'}    "
               f"query {'已剥离' if policy.strip_query else '保留'}")
 
@@ -258,11 +256,12 @@ def cmd_backup(args):
         target = Path(args.out)
     else:
         target = db_path.with_name(f"{db_path.name}.bak-{datetime.now():%Y%m%d_%H%M%S}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    with _open_db(db_path, cfg) as db:
-        with sqlite3.connect(str(target)) as dest:
-            db.conn.backup(dest)
+    try:
+        with _open_db(db_path, cfg) as db:
+            db.backup_to(target)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f"【错误】备份失败：{exc}")
+        return
 
     size_mb = target.stat().st_size / 1024 / 1024
     print(f"已备份到：{target}（{size_mb:.2f} MB）")
@@ -272,18 +271,8 @@ def cmd_restore(args):
     """从备份文件恢复数据库（会覆盖当前数据库）。"""
     _, cfg, db_path, _ = _setup_paths()
     source = Path(args.source)
-    if not source.exists():
+    if not source.is_file():
         print(f"备份文件不存在：{source}")
-        return
-
-    lock = TrackingLock(cfg)
-    try:
-        if lock.holder_alive():
-            print("【错误】检测到后台采集进程正在运行，直接覆盖数据库可能导致冲突或数据损坏。")
-            print("        请先执行 python main.py stop（或关闭界面）停止追踪后再恢复。")
-            return
-    except LockError as exc:
-        print(f"【错误】无法确认采集锁状态，已取消恢复：{exc}")
         return
 
     if db_path.exists() and not args.force:
@@ -292,13 +281,22 @@ def cmd_restore(args):
               "建议先执行 python main.py backup 保留现状。")
         return
 
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(str(source)) as src:
-        with _open_db(db_path, cfg) as db:
-            src.backup(db.conn)
-
-    with sqlite3.connect(str(db_path)) as conn:
-        total = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+    # 整个校验和恢复过程持锁，避免检查完 holder_alive 后后台又开始采集。
+    lock = TrackingLock(cfg)
+    try:
+        if not lock.acquire():
+            print("【错误】后台采集正在运行，请先停止追踪后再恢复。")
+            return
+    except LockError as exc:
+        print(f"【错误】无法获取采集锁，已取消恢复：{exc}")
+        return
+    try:
+        total = restore_backup(source, db_path)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f"【错误】恢复失败：{exc}")
+        return
+    finally:
+        _release_or_warn(lock)
     print(f"已从 {source} 恢复，共 {total} 条记录")
 
 
@@ -308,7 +306,8 @@ def cmd_demo(args):
     _, cfg, db_path, _ = _setup_paths()
     target = Path(args.db) if getattr(args, "db", "") else db_path
     with _open_db(target, cfg) as db:
-        if target == db_path and db.count_sessions() > 0 and not getattr(args, "force", False):
+        if (db_path.exists() and target.samefile(db_path) and db.count_sessions() > 0
+                and not getattr(args, "force", False)):
             print(f"【保护】真实数据库已有 {db.count_sessions()} 条历史记录：{db_path}")
             print("        为避免示例数据混入真实统计，本次未写入。")
             print("        可指定独立文件：python main.py demo --db data/demo.db")
@@ -317,7 +316,7 @@ def cmd_demo(args):
         seed_demo_data(db, days=7)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="屏幕聚焦进程使用时长统计与可视化（仅 Windows）")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -349,7 +348,7 @@ def main():
     p_g_check.add_argument("--path", default="", help="exe 完整路径，如 C:\\Riot Games\\VALORANT\\live\\VALORANT.exe")
     p_g_check.add_argument("--title", default="", help="窗口标题（可选）")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     handlers = {
         "start": cmd_start,
         "stop": cmd_stop,

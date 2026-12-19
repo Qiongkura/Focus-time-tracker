@@ -6,66 +6,72 @@
 
 </div>
 
-A Windows desktop tool built with Python that automatically detects the currently focused foreground window/process, records usage duration, and visualizes it with a light-themed interface.
+Focus Time Tracker is a Windows desktop app that records time spent in the foreground. Explore app, website, game and system usage, select a date, and open an hourly breakdown from a chart. The interface is in Chinese.
 
-- **Foreground Window Capture**: Samples the current foreground window via Win32 API (using only the standard library `ctypes`), identifies desktop apps, games, browsers, and desktop/lock screen, and automatically classifies them;
-- **Game Identification Rule Engine**: Uses "launcher / install directory" keywords + process name rules for automatic identification. Supports Steam / Riot / Epic / Battle.net / WeGame / miHoYo and more. Rules can be customized in `game_rules.json`;
-- **Specific Website Identification**: Matches browser window titles against browser history databases (SQLite) to determine the current website. Supports Chrome / Edge / Firefox; all matching is done locally with no network calls or data uploads.
+![Overview layout preview with sample data](docs/overview.png)
 
-## Features
+[Focus timer](docs/focus.png) · [First launch](docs/welcome.png) · [Statistics layout](docs/statistics.png) · [Records layout](docs/records.png) · [Expanded record](docs/drilldown.png) · [Categories](docs/categories.png) · [Settings](docs/settings.png) · [Sample daily report](docs/daily-report.png) · [Sample weekly report](docs/weekly-report.png)
 
-| Feature | Description |
+## Quick start
+
+Extract the entire portable ZIP to a writable folder. Keep the `_internal` directory next to `屏幕使用时间.exe`. Double-click the executable to start tracking. To run from source, install Python 3.10 or later with Tk on Windows 10 or 11 and run the following commands from the project root.
+
+```powershell
+python -m pip install -r requirements.txt
+python main.py dashboard
+```
+
+The default minimum session is 3 seconds. An ongoing session is saved every 45 seconds. Pause or resume in the sidebar or the tray menu. Closing the window hides it when the tray is available. Use the tray menu or Settings to quit.
+
+## Using the dashboard
+
+| Page | Actions |
 | --- | --- |
-| Foreground Window Capture | Samples the current foreground window via Win32 API, automatically identifies and classifies desktop apps, games, browsers, desktop/lock screen |
-| Game Identification Rule Engine | Uses "launcher / install directory" keywords + process name rules for automatic identification, no need to maintain individual game names |
-| Specific Website Identification | Matches browser window titles against browser history databases to determine the current website, supports Chrome / Edge / Firefox |
-| Automatic Website Deduplication | Suffixes like "and N other pages" in multi-tab window titles are cleaned up, same website is automatically merged for statistics |
-| Session Recording | Accumulates duration per "process / website", stored in SQLite (WAL mode, supports concurrent GUI reads + background writes) |
-| Light-themed GUI | Five pages — Home (Overview), Statistics, Detailed Records, Categories, and Settings — with left navigation bar + right content area |
-| Statistics Charts | Today's hourly usage bar chart, 7-day category trend chart (rounded bars, average line), auto-scales with window resizing |
-| Detailed Records Merged by Hour | Same process/website within the same hour is merged into one row, displaying time range with total duration and occurrence count |
-| Full Category Display | Three cards for Apps / Games / Websites, showing all processes/websites in each category with duration and percentage of category total |
-| Manual Category Override | Each process row has a "Move to Game / Move to App" button. Clicking permanently assigns to the target category, effective immediately |
-| System Tray Persistence | Minimizes to tray while continuing to record; tray menu can restore the main window or exit |
-| Mutual-Exclusion Capture | `dashboard` and `start` share the same lock, ensuring only one capture process writes to the database at a time |
-| Real-time Refresh | Home, Categories, and Settings pages refresh data every 2 seconds |
+| Overview | See totals, changes, peaks and rankings. Hover over a bar for the category breakdown. Select an hour or category to see records, or a weekday to open that date |
+| Focus timer | Select 15, 25, 45 or 60 minutes in the sidebar. Pause, resume or reset the timer. Press `Esc` to return and follow progress in the sidebar |
+| Statistics | Check the total, peak hour and average across active days. Hover over stacked bars to see times by category and click to open records. Export a daily and trailing seven-day PNG, or a week-to-date report |
+| Records | Search by name, domain or recorded title. Filter by category and sort by recency or duration. Bars show the fraction of an hour used. Expand a row to inspect titles and timestamps for individual fragments. Pages contain up to 60 hourly groups |
+| Categories | Search across all pages by name, process or website. Shares use the full category total. Move a process between apps and games, update historical records and restore automatic classification |
+| Settings | Choose a scene from three previews. This saves the scene and keeps other edits pending. Configure sampling, idle detection, startup and privacy. Back up, restore or clear history |
+
+Today and this week are compared with yesterday and last week up to the same time. Past dates are compared with the full preceding day. Comparisons appear only when both periods have data.
+
+The timer runs independently of tracking. It keeps running in the tray. Windows notification settings determine whether a completion alert appears. Quitting ends the timer. Press `Ctrl+L` on any page or click 换风景 on the overview or timer to switch between lake, coast and aurora. The illustrations are bundled with the app and your choice is saved locally.
+
+Overview, Statistics, Records and Categories share the date selection. Click the calendar to choose an earlier day. Weeks begin on Monday. Averages use active hours or days. From a chart or ranking, open a record and press `Alt+Left` or click the back button to return to the original page and date range. If you selected a different date in Records, it stays selected.
+
+`Ctrl+1` through `Ctrl+5` switch pages. `Ctrl+F` starts a fresh search from another page and retains filters when used within Records. The × in the search field clears just the query. `Esc` closes the calendar, clears filters or returns to the previous view. `Ctrl+S` saves changes only while Settings is visible.
+
+## Privacy and recovery
+
+- The app stores records locally in `data/usage.db`. It saves window titles and URL paths by default and strips credentials, query strings and fragments from standard URLs. Paths and titles may still contain private information. Privacy changes affect new records.
+- To record browser time without page details, turn off both website recognition and title storage. Process exclusions take effect immediately.
+- Export filtered hourly totals or all raw sessions for the selected period as CSV. A title search counts only matching fragments. Export is disabled when the filter has no matches. Raw CSV may contain URLs, executable paths and window titles. PNG reports show process names and totals without page details.
+- Settings can restore a backup after confirmation. The app creates a safety copy first and replaces the session history in a transaction. Current category overrides and retention settings still apply. Clearing history leaves backups and exports intact.
 
 ## Architecture
 
-- **Capture Layer** (`tracker/monitor.py`): Win32 API polls the foreground window every 2 seconds, identifies window process, title, and path, calls the classification engine, writes to SQLite
+- **Capture Layer** (`tracker/monitor.py`): Win32 API polls the foreground window every second by default, identifies window process, title, and path, calls the classification engine, writes to SQLite
+- `tracker/processes.py` reads the foreground process path directly and shares a 10-second process snapshot for display names and icons.
+- `tracker/summaries.py` aggregates the overview and category rankings in one pass. Charts and records use the same hourly split.
 - **Classification Engine** (`tracker/games.py`): Priority is "Manual override > Game rules > Website > App". Rules support path_keywords / process_suffix / process_exact / exclusion rules
 - **Browser Identification** (`tracker/browser.py`): Matches Chrome / Edge / Firefox history databases (SQLite) to extract the current website domain
 - **Storage Layer** (`tracker/db.py`): SQLite WAL mode, supports concurrent GUI reads and background writes; automatically splits cross-midnight sessions by day
-- **GUI Layer** (`tracker/app.py`): Five pages (Home/Statistics/Detailed Records/Categories/Settings), light theme, rounded controls, left navigation bar
-- **System Tray** (`tracker/tray.py`): Minimizes to tray while continuing to record, supports restoring main window and exiting
+- `tracker/lock.py` serializes lock checks, stale-owner cleanup and acquisition. An empty `tracking.guard` file can remain after the collector exits.
+- `tracker/app.py` assembles the pages in `tracker/ui/`. `tracker/report.py` generates PNG files and `tracker/csv_export.py` writes CSV files atomically.
 
-## Requirements
+## Command reference
 
-```bash
-Windows 10 / 11 (depends on Win32 API; macOS / Linux not supported)
-Python 3.10+ (uses str | None and other modern syntax)
-```
-
-Dependencies:
-- `matplotlib>=3.5` (charts)
-- `Pillow` (icon and logo display; falls back to a default placeholder if missing)
-
-## Install & Usage
-
-```bash
-cd focus-time-tracker
-python -m pip install -r requirements.txt
-python -m pip install pillow        # Recommended, used for icons / logo
-```
-
-> **Note**: `dashboard` automatically launches a separate background capture process. `start` also launches capture. The two are mutually exclusive — **do not run both at the same time**, or durations will be double-counted.
-
-Command reference:
+`dashboard` reuses an existing collector and loads Matplotlib on the first visit to Statistics.
 
 | Command | Description |
 | --- | --- |
-| `python main.py dashboard` | Open the GUI (automatically starts background capture) |
+| `python main.py dashboard [--minimized]` | Open the GUI (automatically starts background capture) |
 | `python main.py start` | Background capture (foreground loop, Ctrl+C to stop) |
+| `python main.py stop` | Save the current session and stop the collector |
+| `python main.py backup [--out PATH]` | Back up the database including committed WAL data |
+| `python main.py restore BACKUP --force` | Check the backup and restore it while holding the capture lock |
+| `python main.py doctor` | Check lock status, storage and overlapping sessions |
 | `python main.py stats` | Print today's statistics to console |
 | `python main.py report` | Generate today's report PNG |
 | `python main.py report --days N` | Generate N-day trend chart |
@@ -73,7 +79,7 @@ Command reference:
 | `python main.py game rules` | Print currently active game identification rules |
 | `python main.py game check --path "..." --process ...` | Check if a process/path is classified as a game |
 | `python main.py unlock` | Clear stale capture lock |
-| `python main.py demo` | Generate 7 days of sample data for preview |
+| `python main.py demo --db data/demo.db` | Generate seven days of sample records in a separate database |
 
 ## Usage Example
 
@@ -97,7 +103,7 @@ python main.py now
 python main.py game check --process VALORANT.exe --path "C:\Riot Games\VALORANT\live\VALORANT.exe"
 
 # Generate sample data for preview
-python main.py demo
+python main.py demo --db data/demo.db
 ```
 
 ## Configuration
@@ -106,12 +112,19 @@ python main.py demo
 
 | Key | Description | Default |
 | --- | --- | --- |
+| `landscape` | Background for the overview and timer. Choose `lake`, `coast` or `aurora` | `lake` |
 | `poll_interval_seconds` | Sampling interval in seconds; smaller = more precise, larger = less resource usage | `1.0` |
 | `min_session_seconds` | Window switches shorter than this duration are not recorded, preventing fragmented data | `3` |
-| `exclude_processes` | Process names to exclude from tracking, e.g. `["explorer.exe"]` | `["python.exe"]` |
-| `browser_site_tracking` | Whether to identify specific websites visited in browsers; disabled = browsers tracked as regular apps | `true` |
+| `checkpoint_seconds` | Save an ongoing session every N seconds. The final segment is kept even when it is shorter than the minimum session duration | `45` |
+| `idle_timeout_seconds` | Pause after N seconds of inactivity. Zero disables idle detection | `0` |
+| `exclude_processes` | Case-insensitive process names to exclude from tracking | `[]` |
+| `browser_site_tracking` | When disabled, browsers count as apps. The collector and Settings preview skip history lookups for disabled or excluded browsers | `true` |
 | `data_dir` | Data directory (relative to project root, or absolute path) | `"data"` |
 | `report_dir` | Report directory (relative to project root, or absolute path) | `"reports"` |
+| `retention_days` | Keep N days of history. Zero keeps all history | `0` |
+| `store_window_titles` | Disable to omit titles from new sessions and group unresolved sites under a generic label | `true` |
+| `store_full_url` | Disable to store only the scheme and host | `true` |
+| `strip_url_query` | Remove URL query strings and fragments before storage | `true` |
 
 ### game_rules.json
 
@@ -125,19 +138,30 @@ Game classification is determined by a "rule engine" rather than individually ma
 | `exclude_path_keywords` | Exclusion path keywords to prevent false positives | `netease`, `cloudmusic` |
 | `exclude_process_exact` | Exclusion exact process name matches | `weixin.exe`, `qq.exe` |
 
-Rules **append to the built-in list** by default with automatic deduplication. To completely replace the built-in list, set `replace_defaults` to `true`. Changes take effect after restarting the capture process.
+Rules **append to the built-in list** by default with automatic deduplication. To completely replace the built-in list, set `replace_defaults` to `true`. The collector reloads rules automatically when the file changes.
 
 ### category_overrides.json
 
-Manual category override format: `{ "process_name_lowercase": "app" | "game" }`, e.g. `{"cs2.exe": "app"}`. Classification priority: **Manual override > Game rules > Website > App**. Changes take effect **immediately** without restarting capture.
+Manual category override format: `{ "process_name_lowercase": "应用" | "游戏" }`, e.g. `{"cs2.exe": "应用"}`. Classification priority: **Manual override > Game rules > Website > App**. Changes take effect **immediately** without restarting capture.
 
 ## Testing
 
-No automated tests are available. Manual verification methods:
-- Run `python main.py demo` to generate sample data, then open the GUI to check all pages
-- Run `python main.py now` to verify foreground window identification
-- Run `python main.py game rules` / `game check` to verify game identification rules
-- Run `python main.py stats` to check console statistics output
+Run the automated tests on a Windows desktop with Python 3.10 or newer.
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m ruff check .
+python -m pytest
+```
+
+## Building the portable ZIP
+
+```powershell
+python -m pip install -r requirements-build.txt
+python -m scripts.build_windows
+```
+
+The build writes `dist/屏幕使用时间-风景版-1.5.0.zip` and checks its integrity. It includes default preferences, game rules, a Chinese quick start and license texts. Local history, reports, user preferences and category overrides stay out of the archive. To build again, choose a new filename with `--output dist/another-name.zip`. The executable is unsigned.
 
 ## Contributing
 

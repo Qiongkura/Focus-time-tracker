@@ -1,8 +1,8 @@
 """系统托盘图标（任务栏右下角通知区）——纯标准库 ctypes 实现，无第三方依赖。
 
 用 Win32 Shell_NotifyIcon + 消息窗口实现托盘常驻：
-- 左键单击 / 双击：恢复主界面
-- 右键：弹出菜单（打开主界面 / 退出）
+- 左键单击 / 双击托盘图标或点击完成通知：恢复主界面
+- 右键：弹出菜单（打开主界面 / 暂停或恢复记录 / 退出）
 - 托盘图标为运行时生成的 .ico：蓝色圆角方块 + 白色时钟
 """
 from __future__ import annotations
@@ -23,10 +23,13 @@ WM_APP = 0x8000
 WM_TRAY = WM_APP + 1
 WM_NULL = 0
 NIM_ADD = 0
+NIM_MODIFY = 1
 NIM_DELETE = 2
 NIF_MESSAGE = 0x1
 NIF_ICON = 0x2
 NIF_TIP = 0x4
+NIF_INFO = 0x10
+NIN_BALLOONUSERCLICK = 0x0405  # WM_USER + 5
 WM_LBUTTONUP = 0x202
 WM_LBUTTONDBLCLK = 0x203
 WM_RBUTTONUP = 0x205
@@ -38,6 +41,7 @@ TPM_RIGHTBUTTON = 0x0002
 TPM_RETURNCMD = 0x0100
 ID_OPEN = 1001
 ID_QUIT = 1002
+ID_TOGGLE = 1003
 
 
 class NOTIFYICONDATAW(ctypes.Structure):
@@ -125,6 +129,8 @@ _state = {
     "hinst": None,
     "on_open": None,
     "on_quit": None,
+    "on_toggle": None,
+    "is_tracking": None,
     "class_name": "ScreenTimeTrayMsgWnd_A1B2C3",
 }
 
@@ -132,7 +138,7 @@ _state = {
 def _wnd_proc(hwnd, msg, wparam, lparam):
     if msg == WM_TRAY:
         code = lparam & 0xFFFF
-        if code in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
+        if code in (WM_LBUTTONUP, WM_LBUTTONDBLCLK, NIN_BALLOONUSERCLICK):
             if _state["on_open"]:
                 _state["on_open"]()
             return 0
@@ -150,6 +156,9 @@ def _show_menu(hwnd):
     if not menu:
         return
     user32.AppendMenuW(menu, MF_STRING, ID_OPEN, "打开主界面")
+    if _state["on_toggle"] and _state["is_tracking"]:
+        label = "暂停记录" if _state["is_tracking"]() else "恢复记录"
+        user32.AppendMenuW(menu, MF_STRING, ID_TOGGLE, label)
     user32.AppendMenuW(menu, MF_STRING, ID_QUIT, "退出")
     pt = POINT()
     user32.GetCursorPos(ctypes.byref(pt))
@@ -160,16 +169,17 @@ def _show_menu(hwnd):
     user32.DestroyMenu(menu)
     if cmd == ID_OPEN and _state["on_open"]:
         _state["on_open"]()
+    elif cmd == ID_TOGGLE and _state["on_toggle"]:
+        _state["on_toggle"]()
     elif cmd == ID_QUIT and _state["on_quit"]:
         _state["on_quit"]()
 
 
-def enable_tray(icon_path: str, on_open=None, on_quit=None, tooltip: str = "") -> bool:
+def enable_tray(icon_path: str, on_open=None, on_quit=None, tooltip: str = "",
+                *, on_toggle=None, is_tracking=None) -> bool:
     """添加系统托盘图标。返回是否成功；失败时调用方应回退为任务栏最小化。"""
     if _state["hwnd"]:
         return True
-    _state["on_open"] = on_open
-    _state["on_quit"] = on_quit
 
     hinst = kernel32.GetModuleHandleW(None)
     wc = WNDCLASSW()
@@ -207,9 +217,21 @@ def enable_tray(icon_path: str, on_open=None, on_quit=None, tooltip: str = "") -
         user32.UnregisterClassW(_state["class_name"], hinst)
         return False
 
-    _state.update(hwnd=hwnd, wndproc=_WNDPROC_INSTANCE, nid=nid,
-                  hicon=hicon, hinst=hinst)
+    _state.update(hwnd=hwnd, wndproc=_WNDPROC_INSTANCE, nid=nid, hicon=hicon, hinst=hinst,
+                  on_open=on_open, on_quit=on_quit, on_toggle=on_toggle, is_tracking=is_tracking)
     return True
+
+
+def notify(title: str, message: str) -> bool:
+    """专注计时完成时尝试发送一条托盘通知，遵循系统的免打扰设置。"""
+    if not _state["hwnd"]:
+        return False
+    data = NOTIFYICONDATAW()
+    data.cbSize = ctypes.sizeof(data)
+    data.hWnd, data.uID, data.uFlags = _state["hwnd"], 1, NIF_INFO
+    data.szInfoTitle, data.szInfo = title[:63], message[:255]
+    data.dwInfoFlags = 1
+    return bool(shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(data)))
 
 
 def disable_tray():
@@ -226,18 +248,19 @@ def disable_tray():
         if _state["hinst"]:
             user32.UnregisterClassW(_state["class_name"], _state["hinst"])
     finally:
-        _state.update(hwnd=None, wndproc=None, nid=None, hicon=None, hinst=None)
+        _state.update(hwnd=None, wndproc=None, nid=None, hicon=None, hinst=None,
+                      on_open=None, on_quit=None, on_toggle=None, is_tracking=None)
 
 
-def wake_existing_instance() -> bool:
-    """若已有 GUI 实例常驻系统托盘，向其托盘消息窗口发送恢复指令并返回 True。"""
+def wake_existing_instance(*, silent: bool = False) -> bool:
+    """已在托盘运行时复用该实例。登录时的静默启动不唤醒窗口。"""
     try:
         hwnd = user32.FindWindowExW(
             wintypes.HWND(HWND_MESSAGE), None, _state["class_name"], None,
         )
         if not hwnd:
             return False
-        return bool(user32.PostMessageW(hwnd, WM_TRAY, 1, WM_LBUTTONUP))
+        return silent or bool(user32.PostMessageW(hwnd, WM_TRAY, 1, WM_LBUTTONUP))
     except Exception:
         return False
 
@@ -320,10 +343,10 @@ def _build_ico(pixels, size: int = 32) -> bytes:
 
 
 def _logo_pixels(size: int = 32):
-    """从 assets/logo.png 读取图标像素矩阵（缺资源/出错返回 None）。"""
+    """从 assets/horizon.png 读取图标像素矩阵（缺资源/出错返回 None）。"""
     try:
         from PIL import Image
-        path = resource_path("assets", "logo.png")
+        path = resource_path("assets", "horizon.png")
         if not path.exists():
             return None
         img = Image.open(path).convert("RGBA").resize((size, size), Image.LANCZOS)

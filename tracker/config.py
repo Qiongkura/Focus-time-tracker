@@ -21,7 +21,10 @@ import math
 import sys
 from pathlib import Path
 
+LANDSCAPES = ("lake", "coast", "aurora")
+
 DEFAULTS = {
+    "landscape": "lake",            # 概览和专注计时共用的本地风景
     "poll_interval_seconds": 1.0,   # 前台窗口采样间隔（秒）
     "min_session_seconds": 3,       # 低于该时长的小片段不记录
     "checkpoint_seconds": 45.0,     # 长会话每隔该时长落盘一段，防强杀/断电丢数据
@@ -32,6 +35,7 @@ DEFAULTS = {
     "report_dir": "reports",        # 图表输出目录
     # ---- 隐私与数据保留 ----
     "retention_days": 0,            # 历史保留天数，0 = 永久保留
+    "store_window_titles": True,    # 关闭后不写窗口标题，无法解析域名的网站合并为「网页」
     "store_full_url": True,         # False 时 URL 只保存「协议://域名」
     "strip_url_query": True,        # 保存 URL 时去掉 ?query 与 #fragment
 }
@@ -117,6 +121,12 @@ def normalize_config(raw) -> tuple[dict, list[str]]:
     if unknown:
         problems.append("忽略未知配置项：" + "、".join(unknown))
 
+    if "landscape" in raw:
+        if raw["landscape"] in LANDSCAPES:
+            cfg["landscape"] = raw["landscape"]
+        else:
+            problems.append("风景名称无效，已使用默认湖畔")
+
     # ---- 数值项：类型错误回退默认值，越界夹到安全边界 ----
     numeric = (
         ("poll_interval_seconds", MIN_POLL_INTERVAL, None),
@@ -154,7 +164,7 @@ def normalize_config(raw) -> tuple[dict, list[str]]:
         cfg["checkpoint_seconds"] = cfg["min_session_seconds"]
 
     # ---- 布尔项 ----
-    for key in ("browser_site_tracking", "store_full_url", "strip_url_query"):
+    for key in ("browser_site_tracking", "store_window_titles", "store_full_url", "strip_url_query"):
         if key not in raw:
             continue
         value, ok = _as_bool(raw[key], DEFAULTS[key])
@@ -253,10 +263,13 @@ def project_root() -> Path:
 
 
 def resource_path(*parts: str) -> Path:
-    """静态资源路径：兼容 PyInstaller ``_MEIPASS`` 与源码目录。"""
+    """从 PyInstaller 资源目录、已安装的 Python 包或项目源码中读取静态文件。"""
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         cand = Path(meipass).joinpath(*parts)
         if cand.exists():
             return cand
+    bundled = Path(__file__).resolve().parent.joinpath(*parts)
+    if bundled.exists():
+        return bundled
     return project_root().joinpath(*parts)

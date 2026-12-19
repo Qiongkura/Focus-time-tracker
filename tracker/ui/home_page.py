@@ -1,450 +1,320 @@
-"""首页：今日/本周概览卡片、迷你趋势与时段筛选。
-
-从 ``tracker/app.py`` 拆出。``_period_start()`` / ``_exe_for_process()`` /
-``_make_period_tabs()`` 定义在这里，供记录页、分类页、刷新控制器复用。
-"""
+"""概览、跨页时段选择与汇总缓存。"""
 from __future__ import annotations
 
 import tkinter as tk
 from datetime import datetime, timedelta
-from tkinter import ttk
 
 from .. import theme
-from ..overrides import override_for
-from ..utils import fmt_minsec
+from ..icons import draw_icon
 from ..widgets import (
     FlowFrame,
-    ProgressBar,
     RoundedButton,
     RoundedCard,
     ScrollArea,
-    get_default_icon,
+    SegmentedControl,
     get_display_name,
     get_exe_icon,
-    get_globe_icon,
     resolve_exe_path,
 )
-from .common import shorten, site_display
+from .common import fit_text, short_duration, site_display
+from .comparison import compare_usage
+from .landscape import Horizon
+from .overview import UsageOverview, duration_parts
+from .periods import PERIODS, CalendarPanel, period_caption, period_start
+from .rankings import RankingCard
 
 MAX_ROWS = 5
-
-# 行内容的最小可用宽度（逻辑像素）：再窄就会挤到名称/时长，不如给个下限
-CONTENT_MIN_WIDTH = 280
-# 名称列预留宽度：图标列 + 右侧时长列
-NAME_RESERVE = 150
-# 重建判据的宽度量化步长
-WIDTH_QUANTIZE_STEP = 24
+s = theme.scale
 
 
 class HomePageMixin:
     """首页概览卡片与时段切换。"""
 
-    # ---------- 尺寸换算 ----------
+    def _make_period_tabs(self, parent):
+        tabs = SegmentedControl(parent, PERIODS, self.period, self.set_period, height=36)
+        tabs.pack(side="right")
+        date_button = RoundedButton(
+            parent, text=period_caption(self.period, datetime.now()), width=176,
+            height=36, icon="calendar", command=lambda: self._toggle_calendar(date_button),
+            font=theme.font(9), fill=theme.CARD_BG, fg=theme.TEXT, outline=theme.BORDER)
+        date_button.pack(side="right", padx=(0, s(12)))
+        self._period_controls.append((tabs, date_button))
 
-    def _content_width(self, card_width: float) -> int:
-        """卡片宽度 -> 行内容可用宽度（两侧各留 16 逻辑像素）。"""
-        return int(max(theme.scale(CONTENT_MIN_WIDTH), card_width - theme.scale(32)))
+    def _toggle_calendar(self, button):
+        if self._calendar:
+            self._close_calendar()
+            return
+        now = datetime.now()
+        self._calendar = CalendarPanel(self.main, self._period_start(now).date(),
+                                       now.date(), self._choose_date)
+        self._calendar_anchor = button
+        x = button.winfo_rootx() - self.main.winfo_rootx() + button.winfo_width()
+        y = button.winfo_rooty() - self.main.winfo_rooty() + button.winfo_height() + s(6)
+        self._calendar.place(x=max(s(300), x), y=y, anchor="ne")
+        self._calendar.lift()
+
+    def _dismiss_calendar(self, event):
+        if not self._calendar:
+            return
+        widget = event.widget
+        while isinstance(widget, tk.Misc):
+            if widget in (self._calendar, self._calendar_anchor):
+                return
+            widget = widget.master
+        self._close_calendar()
+
+    def _close_calendar(self):
+        if self._calendar:
+            self._calendar.destroy()
+            self._calendar = None
 
     @staticmethod
-    def _quantize_width(width: int) -> int:
-        step = max(1, int(theme.scale(WIDTH_QUANTIZE_STEP)))
-        return int(width // step) * step
+    def _period_for_date(day):
+        days = (datetime.now().date() - day).days
+        if days < 0:
+            return None
+        return PERIODS[days] if days in (0, 1) else day.isoformat()
 
-    def _make_period_tabs(self, parent) -> dict[str, RoundedButton]:
-        """创建跨页面同步的「今日 / 本周」切换按钮组。"""
-        tabs = tk.Frame(parent, bg=theme.BG)
-        tabs.pack(side="right")
-        group: dict[str, RoundedButton] = {}
-        for t in ("今日", "本周"):
-            btn = RoundedButton(tabs, text=t, width=72, height=30, radius=6,
-                                selectable=True, selected=(t == self.period),
-                                font=theme.font(10), fill=theme.ACCENT, fg="#FFFFFF",
-                                bg=theme.BG, command=lambda t=t: self.set_period(t))
-            btn.pack(side="left", padx=2)
-            group[t] = btn
-        groups = getattr(self, "_period_btn_groups", None)
-        if groups is None:
-            self._period_btn_groups = [group]
+    def _choose_date(self, day):
+        if period := self._period_for_date(day):
+            self.set_period(period)
+
+    def _sync_period_controls(self, now):
+        caption = period_caption(self.period, now)
+        for tabs, date_button in self._period_controls:
+            tabs.set(self.period)
+            date_button.set_text(caption)
+
+    def set_period(self, period: str):
+        self._select_period(period)
+        self.refresh()
+
+    def _select_period(self, period: str):
+        """先同步日期，跳转时只刷新目标页，避免在原图上重新绘制中间状态。"""
+        self._close_calendar()
+        if period != self.period:
+            if self._records_focus and self._records_focus[0] == "hour":
+                self._records_focus = None
+                self._records_sig = None
+            self._home_scroll.canvas.yview_moveto(0)
+        self.period = period
+        self._sync_period_controls(datetime.now())
+
+    def _period_start(self, now: datetime | None = None) -> datetime:
+        return period_start(self.period, now or datetime.now())
+
+    def _period_bounds(self, now):
+        start = self._period_start(now)
+        end = now if self.period in ("今日", "本周") else start + timedelta(days=1)
+        return start, end
+
+    def _open_bucket(self, index):
+        if self.period == "本周":
+            self._choose_date(self._period_start().date() + timedelta(days=index))
         else:
-            groups.append(group)
-        return group
+            self._open_records(hour=index)
 
-    # ---------- 首页 ----------
     def _build_home(self):
         page = self.pages["home"]
-        sc = ScrollArea(page, bg=theme.BG, min_width=380, respect_req=False)
-        sc.pack(fill="both", expand=True)
-        inner = sc.inner
-
-        header = tk.Frame(inner, bg=theme.BG)
-        header.pack(fill="x", padx=theme.scale(28), pady=(theme.scale(32), 0))
-        tk.Label(header, text="概览", font=theme.font(22, True),
-                 fg=theme.TEXT_TITLE, bg=theme.BG).pack(side="left")
-        self.tab_buttons = self._make_period_tabs(header)
-
-        # 跨 0 点提示横幅（默认隐藏，日期变化时显示几秒后自动消失）
+        self._page_header(page, "使用概览", periods=True)
+        area = self._home_scroll = ScrollArea(page, min_width=380, respect_req=False)
+        area.pack(fill="both", expand=True)
+        inner = area.inner
+        padx = s(theme.PAGE_MARGIN)
         self.day_banner = tk.Label(inner, text="", font=theme.font(9), fg=theme.ACCENT,
-                                   bg=theme.ACCENT_LIGHTER, anchor="w", justify="left",
-                                   padx=theme.scale(10), pady=4)
+                                   bg=theme.ACCENT_LIGHT, anchor="w", justify="left",
+                                   padx=s(12), pady=s(7))
         self._banner_timer = None
+        self.horizon = Horizon(inner, self._scene, self._change_scene, self.focus_view.open)
+        self.horizon.pack(fill="x", padx=padx)
+        self.overview = UsageOverview(inner, self._open_bucket, self._open_records)
+        self.overview.pack(fill="x", padx=padx, pady=(s(theme.GAP), 0))
 
-        self.freq_title = tk.Label(inner, text="最为频繁", font=theme.font(12, True),
-                                   fg=theme.SUB, bg=theme.BG)
-        self.freq_title.pack(anchor="w", padx=theme.scale(30), pady=(theme.scale(16), 8))
-
+        inner = self._home_details = tk.Frame(inner, bg=theme.BG)
         cards = tk.Frame(inner, bg=theme.BG)
-        cards.pack(fill="x", padx=theme.scale(28))
-        cards.bind("<Configure>", lambda _e: self._relayout_home_cards())
-        cards.grid_columnconfigure(0, weight=1, uniform="hcard")
-        cards.grid_columnconfigure(1, weight=1, uniform="hcard")
-        self.app_card = self._make_freq_card(cards, "应用", "📦", theme.CARD_BG, 0)
-        self.site_card = self._make_freq_card(cards, "网站", "🌐", theme.ACCENT_LIGHTER, 1)
+        cards.pack(fill="x", padx=padx, pady=(s(theme.GAP), 0))
+        self.app_card = RankingCard(cards, "桌面程序", "应用", self._open_records,
+                                    more=lambda: self._open_categories("全部"))
+        self.site_card = RankingCard(cards, "常访网站", "网站", self._open_records,
+                                     more=lambda: self._open_categories("网站"))
+        for card in (self.app_card, self.site_card):
+            self._card_widgets[card.category] = card
+            self._card_rows[card.category] = card.rows
+        cards.bind("<Configure>", lambda e: self._relayout_home_cards())
+        # 未布局时先给出两列的自然高度，避免空容器初次映射时闪烁。
+        self._position_home_cards("side")
 
         filter_row = tk.Frame(inner, bg=theme.BG)
-        filter_row.pack(fill="x", padx=theme.scale(30), pady=(theme.scale(16), 8))
-        tk.Label(filter_row, text="分类", font=theme.font(10), fg=theme.SUB,
-                 bg=theme.BG).pack(side="left", padx=(0, 8))
-        self.filter_combo = ttk.Combobox(filter_row, values=("全部", "应用", "游戏", "网站"),
-                                         state="readonly", width=8)
-        self.filter_combo.set(self.filter)
-        self.filter_combo.bind("<<ComboboxSelected>>", lambda _e: self._apply_filter())
-        self.filter_combo.pack(side="left")
+        filter_row.pack(fill="x", padx=padx, pady=(s(18), s(10)))
+        tk.Label(filter_row, text="分类摘要", font=theme.font(12, True), fg=theme.TEXT_TITLE,
+                 bg=theme.BG, padx=0).pack(side="left")
+        self.filter_combo = SegmentedControl(filter_row, ("全部", "应用", "网站", "游戏"),
+                                              self.filter, lambda v: self._apply_filter(),
+                                              item_width=54, height=32)
+        self.filter_combo.pack(side="right")
 
-        # 注意：FlowFrame.__init__ 内部会执行 theme.scale()，此处传逻辑像素，避免高分屏双重放大
-        mini_row = FlowFrame(inner, bg=theme.BG, item_width=210, item_height=92, gap=12)
-        mini_row.pack(fill="x", padx=theme.scale(24), pady=(theme.scale(8), theme.scale(24)))
-        self.mini_row = mini_row
+        mini_row = self.mini_row = FlowFrame(inner, item_width=210, item_height=88, gap=12)
+        mini_row.pack(fill="x", padx=padx - s(12) // 2, pady=(0, s(20)))
         self.mini_cards = []
-        for bg, fg in theme.MINI_CARDS:
-            card = RoundedCard(mini_row, fill=bg, radius=theme.CARD_RADIUS,
-                               width=theme.scale(240), height=theme.scale(92))
+        for icon, (_, fg) in zip(("clock", "star", "apps", "pie"), theme.MINI_CARDS, strict=True):
+            card = RoundedCard(mini_row)
             mini_row.add(card)
-            value = tk.Label(card, text="--", font=theme.font(17, True), fg=fg, bg=bg)
-            caption = tk.Label(card, text="", font=theme.font(9), fg=fg, bg=bg)
-            card.create_window(theme.scale(14), theme.scale(14), window=value, anchor="nw")
-            card.create_window(theme.scale(14), theme.scale(52), window=caption, anchor="nw")
+            draw_icon(card, s(24), s(24), icon, fg, 17)
+            caption = tk.Label(card, text="", font=theme.font(9), fg=theme.SUB,
+                               bg=theme.CARD_BG, bd=0, padx=0)
+            value = tk.Label(card, text="—", fg=theme.TEXT_TITLE, bg=theme.CARD_BG,
+                             font=theme.font(13, True), bd=0, padx=0)
+            card.create_window(s(40), s(24), window=caption, anchor="w")
+            card.create_window(s(16), s(56), window=value, anchor="w")
+            card.bind("<Configure>", lambda e, v=value: self._fit_metric(v), add="+")
             self.mini_cards.append((card, value, caption))
 
-    def _make_freq_card(self, parent, title, icon, fill, col):
-        card = RoundedCard(parent, fill=fill, radius=theme.CARD_RADIUS, height=theme.scale(390))
-        card.grid(row=0, column=col, sticky="nsew", padx=theme.scale(8), pady=theme.scale(4))
-        head = tk.Frame(card, bg=fill)
-        card.create_window(theme.scale(16), theme.scale(14), window=head, anchor="nw")
-        tk.Label(head, text=icon, font=("Segoe UI Emoji", 13), bg=fill).pack(side="left")
-        tk.Label(head, text=title, font=theme.font(12, True), fg=theme.TEXT,
-                 bg=fill).pack(side="left", padx=(6, 0))
-        total = tk.Label(head, text="", font=theme.font(10), fg=theme.SUB, bg=fill)
-        total.pack(side="left", padx=12)
-        self._card_total_labels[title] = total
-        self._card_rows[title] = []
-        return card
+    @staticmethod
+    def _fit_metric(label):
+        width = label.master.winfo_width() - s(32)
+        if width <= 0:
+            return
+        value = getattr(label, "value", "—")
+        for size in (13, 12, 11):
+            font = theme.font(size, True)
+            display = fit_text(label, value, font, width)
+            if display == value:
+                break
+        label.configure(text=display, font=font)
 
     def _relayout_home_cards(self):
-        """首页双卡片：横向放得下就并排，放不下自动竖排。"""
-        cards = self.app_card.master
-        w = cards.winfo_width()
-        if w <= 10:
-            return
-        card_w = (w - theme.scale(16)) / 2.0
-        mode = "side" if card_w >= theme.scale(300) else "stack"
+        w = self.app_card.master.winfo_width()
+        if w > 10:
+            self._position_home_cards("side" if w >= s(690) else "stack")
+
+    def _position_home_cards(self, mode):
         if mode == self._home_card_mode:
             return
         self._home_card_mode = mode
-
-        for c in (self.app_card, self.site_card):
-            c.grid_forget()
-        if mode == "side":
-            self.app_card.grid(row=0, column=0, sticky="nsew",
-                               padx=theme.scale(8), pady=theme.scale(4))
-            self.site_card.grid(row=0, column=1, sticky="nsew",
-                                padx=theme.scale(8), pady=theme.scale(4))
-            cards.grid_columnconfigure(0, weight=1, uniform="hcard")
-            cards.grid_columnconfigure(1, weight=1, uniform="hcard")
-        else:
-            cards.grid_columnconfigure(1, weight=0, uniform="", minsize=0)
-            cards.grid_columnconfigure(0, weight=1, uniform="", minsize=0)
-            self.app_card.grid(row=0, column=0, sticky="ew", pady=theme.scale(6))
-            self.site_card.grid(row=1, column=0, sticky="ew", pady=theme.scale(6))
-        try:
-            self.root.after_idle(self._refresh_card_widths)
-        except tk.TclError:
-            pass
-
-    def set_period(self, period: str):
-        self.period = period
-        for group in getattr(self, "_period_btn_groups", [self.tab_buttons]):
-            for t, btn in group.items():
-                btn.set_selected(t == period)
-        self._records_sig = None
-        self._records_dirty = True
-        self.refresh()
+        cards = self.app_card.master
+        side = mode == "side"
+        gap = s(theme.GAP)
+        cards.grid_columnconfigure(0, weight=1, uniform="cards" if side else "")
+        cards.grid_columnconfigure(1, weight=int(side), uniform="cards" if side else "")
+        self.app_card.grid(row=0, column=0, sticky="nsew", padx=(0, gap // 2 if side else 0))
+        self.site_card.grid(row=0 if side else 1, column=int(side), sticky="nsew",
+                            padx=(gap // 2 if side else 0, 0), pady=(0 if side else gap, 0))
 
     def _apply_filter(self):
-        self.filter = self.filter_combo.get() or self.filter or "应用"
-        self.filter_combo.set(self.filter)
+        self.filter = self.filter_combo.get()
         self.refresh()
-
-    def _period_start(self) -> datetime:
-        now = datetime.now()
-        if self.period == "本周":
-            monday = now - timedelta(days=now.weekday())
-            return monday.replace(hour=0, minute=0, second=0, microsecond=0)
-        return now.replace(hour=0, minute=0, second=0, microsecond=0)
 
     def _exe_for_process(self, process: str) -> str:
         exe = resolve_exe_path(process)
         if exe:
-            cache = getattr(self, "_db_exe_cache", None)
-            if isinstance(cache, dict):
-                cache[process] = exe
+            self._db_exe_cache[process] = exe
             return exe
-        cache = getattr(self, "_db_exe_cache", None)
-        if isinstance(cache, dict) and process in cache:
-            return cache[process]
-        try:
-            if hasattr(self.db, "latest_exe_path"):
-                found = self.db.latest_exe_path(process)
-            else:
-                row = self.db.conn.execute(
-                    "SELECT exe_path FROM sessions WHERE process=? AND exe_path<>'' "
-                    "ORDER BY id DESC LIMIT 1", (process,)).fetchone()
-                found = row[0] if row and row[0] else ""
-            if isinstance(cache, dict):
-                cache[process] = found
-            return found
-        except Exception as exc:  # noqa: BLE001
-            self._log_error("exe_lookup", exc)
-        return ""
-
-    def _process_item(self, a, full_name=False):
-        exe = self._exe_for_process(a["process"])
-        name = get_display_name(a["process"], exe)
-        icon = get_exe_icon(exe, 40) if exe else get_default_icon(40)
-        return {"icon": icon,
-                "name": name if full_name else shorten(name, 18),
-                "seconds": a["seconds"],
-                "category": a["category"],
-                "process": a["process"]}
-
-    def _site_item(self, s, full_name=False):
-        return {"icon": get_globe_icon(40),
-                "name": (site_display(s) if full_name else shorten(site_display(s), 18)),
-                "seconds": s["seconds"], "category": "网站"}
-
-    def _sync_card(self, card, card_key, items, total, fill, bar_color,
-                   show_pct=False, full_name=False, actions=False):
-        self._card_widgets[card_key] = card
-        self._card_payload[card_key] = (items, total, fill, bar_color,
-                                        show_pct, full_name, actions)
-        if card_key not in self._card_bound:
-            self._card_bound.add(card_key)
-            card.bind("<Configure>", lambda _e, k=card_key: self._on_card_resize(k), add="+")
-
-        w = card.winfo_width()
-        if w > 10:
-            self._card_widths[card_key] = w
-        else:
-            w = self._card_widths.get(card_key, theme.scale(640))
-        width = self._content_width(w)
-        sig = (self._quantize_width(width), [it["name"] for it in items])
-        if self._rows_sig.get(card_key) != sig:
+        if process not in self._db_exe_cache:
             try:
-                card.delete("rowwin")
-                self._build_card_rows(card, card_key, items, fill, bar_color,
-                                      width, show_pct, full_name, actions)
-                self._rows_sig[card_key] = sig
-            except Exception:
-                self._card_rows[card_key] = []
-                raise
-            self._update_card_rows(card_key, items, total, show_pct, full_name)
-        else:
-            self._update_card_rows(card_key, items, total, show_pct, full_name)
-
-    def _on_card_resize(self, card_key):
-        if getattr(self, "_closing", False):
-            return
-        try:
-            self._apply_card_widths(card_key)
-        except Exception as exc:  # noqa: BLE001
-            self._log_error("card_resize", exc)
-
-    def _apply_card_widths(self, card_key):
-        rows = self._card_rows.get(card_key)
-        card = self._card_widgets.get(card_key)
-        if not rows or card is None:
-            return
-        w = card.winfo_width()
-        if w <= 10:
-            return
-        width = self._content_width(w)
-        if self._card_applied_width.get(card_key) == width:
-            return
-        self._card_applied_width[card_key] = width
-        self._card_widths[card_key] = w
-
-        name_area = max(theme.scale(120), width - theme.scale(NAME_RESERVE))
-        y = theme.scale(54)
-        for info in rows:
-            if info.get("name_area") != name_area:
-                info["name_area"] = name_area
-                info["name"].config(wraplength=name_area)
-                info["row_h"] = (max(theme.scale(58),
-                                     info["name"].winfo_reqheight() + theme.scale(36))
-                                 + info["extra_h"])
-            if info.get("applied_row_h") != info["row_h"]:
-                info["applied_row_h"] = info["row_h"]
-                info["row"].configure(height=info["row_h"])
-            card.itemconfigure(info["win"], width=width)
-            card.coords(info["win"], theme.scale(16), y)
-            y += info["row_h"] + theme.scale(6)
-        height = y + theme.scale(10)
-        self._card_heights[card_key] = height
-        if card_key in self._card_autosize and card.winfo_height() != int(height):
-            card.configure(height=int(height))
-
-    def _refresh_card_widths(self):
-        if getattr(self, "_closing", False):
-            return
-        for card_key in list(self._card_rows):
-            try:
-                self._apply_card_widths(card_key)
+                self._db_exe_cache[process] = self.db.latest_exe_path(process)
             except Exception as exc:  # noqa: BLE001
-                self._log_error("card_resize", exc)
+                self._log_error("exe_lookup", exc)
+                return ""
+        return self._db_exe_cache[process]
 
-    def _build_card_rows(self, card, card_key, items, fill, bar_color, width,
-                         show_pct=False, full_name=False, actions=False):
-        rows = []
-        if not items:
-            items = [{"icon": None, "name": "今日暂无记录", "seconds": 0, "category": ""}]
-        y = theme.scale(54)
-        name_area = max(theme.scale(120), width - theme.scale(NAME_RESERVE))
-        for it in items:
-            try:
-                row = tk.Frame(card, bg=fill)
-                icon_lbl = tk.Label(row, image=it["icon"] if it["icon"] else get_default_icon(40),
-                                    bg=fill)
-                name_lbl = tk.Label(row, text=it["name"], font=theme.font(10, True),
-                                    fg=theme.TEXT, bg=fill, anchor="w",
-                                    justify="left", wraplength=name_area)
-                bar = ProgressBar(row, width=max(theme.scale(60), width - theme.scale(220)),
-                                  height=8, fill=bar_color)
-                time_lbl = tk.Label(row, text="", font=theme.font(9), fg=theme.SUB,
-                                    bg=fill, anchor="e")
-                actions_frame = None
-                extra_h = 0
-                if actions and it.get("process") and it.get("category") in ("应用", "游戏"):
-                    proc = it["process"]
-                    target = "游戏" if it["category"] == "应用" else "应用"
-                    actions_frame = tk.Frame(row, bg=fill)
-                    RoundedButton(
-                        actions_frame, text=f"移到{target}",
-                        command=self._make_mover(proc, target), width=64, height=22,
-                        radius=5, fill=theme.ACCENT_LIGHTER, fg=theme.ACCENT,
-                        bg=fill, font=theme.font(8, True),
-                    ).pack(side="left", padx=(0, theme.scale(6)))
-                    if override_for(proc):
-                        RoundedButton(
-                            actions_frame, text="还原自动",
-                            command=self._make_mover(proc, None), width=64, height=22,
-                            radius=5, fill=theme.SECONDARY_BG, fg=theme.SUB,
-                            bg=fill, font=theme.font(8, True),
-                        ).pack(side="left")
-                    extra_h = theme.scale(26)
-                row_h = max(theme.scale(58), name_lbl.winfo_reqheight() + theme.scale(36)) + extra_h
-                row.configure(height=row_h)
-                row.grid_propagate(False)
-                icon_lbl.grid(row=0, column=0, rowspan=3 if actions_frame else 2,
-                              padx=(theme.scale(16), theme.scale(10)), pady=theme.scale(6))
-                name_lbl.grid(row=0, column=1, columnspan=2, sticky="w",
-                              padx=(0, theme.scale(16)), pady=(theme.scale(8), 0))
-                bar.grid(row=1, column=1, sticky="ew", pady=(0, theme.scale(6)))
-                time_lbl.grid(row=1, column=2, sticky="e",
-                              padx=(theme.scale(8), theme.scale(16)), pady=(0, theme.scale(6)))
-                if actions_frame:
-                    actions_frame.grid(row=2, column=1, columnspan=2, sticky="e",
-                                       padx=(0, theme.scale(16)), pady=(2, theme.scale(4)))
-                row.grid_columnconfigure(1, weight=1)
-                win = card.create_window(theme.scale(16), y, window=row, anchor="nw",
-                                         width=width, tags="rowwin")
-                rows.append({"icon": icon_lbl, "name": name_lbl, "bar": bar,
-                             "time": time_lbl, "actions": actions_frame,
-                             "row": row, "win": win, "extra_h": extra_h,
-                             "name_area": name_area, "row_h": row_h,
-                             "applied_row_h": row_h})
-                y += row_h + theme.scale(6)
-            except Exception:
-                continue
-        self._card_rows[card_key] = rows
-        self._card_applied_width[card_key] = width
-        self._card_heights[card_key] = y + theme.scale(10)
+    def _process_item(self, a):
+        exe = self._exe_for_process(a["process"])
+        return {**a, "name": get_display_name(a["process"], exe),
+                "icon": get_exe_icon(exe, s(32))}
 
-    def _empty_guide(self, hint_week=False):
-        """今日无记录时的引导行：附昨日总时长，避免跨 0 点后误以为数据丢失。"""
-        try:
-            now = datetime.now()
-            today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-            secs = self.db.total_seconds_between(today - timedelta(days=1), today)
-            if secs > 0:
-                extra = "（可切“本周”查看）" if hint_week else ""
-                return [{"icon": None,
-                         "name": f"今日暂无记录 · 昨日共 {fmt_minsec(secs)}{extra}",
-                         "seconds": 0, "category": ""}]
-        except Exception as exc:  # noqa: BLE001
-            self._log_error("ui", exc)
-        return [{"icon": None, "name": "今日暂无记录", "seconds": 0, "category": ""}]
-
-    def _update_card_rows(self, card_key, items, total, show_pct=False, full_name=False):
-        rows = self._card_rows.get(card_key, [])
-        if not items:
-            items = [{"icon": None, "name": "今日暂无记录", "seconds": 0, "category": ""}]
-        for i, row in enumerate(rows):
-            if i >= len(items):
-                break
-            it = items[i]
-            row["icon"].config(image=it["icon"] if it["icon"] else get_default_icon(40))
-            row["name"].config(text=it["name"])
-            ratio = it["seconds"] / total if total > 0 else 0.0
-            row["bar"].set(ratio)
-            if it["seconds"] > 0:
-                text = fmt_minsec(it["seconds"])
-                if show_pct and total > 0:
-                    pct = it["seconds"] / total * 100
-                    pct_text = f"{pct:.1f}%" if pct < 10 else f"{pct:.0f}%"
-                    text += f" · {pct_text}"
-                row["time"].config(text=text)
-            else:
-                row["time"].config(text="")
+    @staticmethod
+    def _site_item(site):
+        return {"name": site_display(site), "site": site["site"], "icon": None,
+                "category": "网站", "seconds": site["seconds"]}
 
     def _period_snapshot(self, start, end):
-        """同一时间窗内只查一次库，供首页/小卡片/分类页共用。"""
-        return {
-            "start": start,
-            "end": end,
-            "apps": self.db.desktop_summary_between(start, end),
-            "sites": self.db.sites_summary_between(start, end),
-            "cats": self.db.category_summary_between(start, end),
-        }
+        """缓存最近一个时间窗，切页、筛选和无写入的定时刷新复用汇总。"""
+        revision = self.db.period_revision(start, end)
+        cached = getattr(self, "_period_cache", None)
+        if cached is None or cached["revision"] != revision:
+            cached = {"revision": revision, "start": start, **self.db.period_summary_between(start, end)}
+            if not cached["cats"] and start.date() == end.date():
+                cached["yesterday"] = self.db.total_seconds_between(start - timedelta(days=1), start)
+            self._period_cache = cached
+        return cached
 
-    def _refresh_home(self, start, end, snapshot=None):
-        snap = snapshot or self._period_snapshot(start, end)
-        apps = snap["apps"]
-        sites = snap["sites"]
-        has_game = any(a["category"] == "游戏" for a in apps)
+    def _empty_guide(self, snap, category):
+        name = f"暂无{category}记录"
+        if category == "网站" and not self.cfg.get("browser_site_tracking", True):
+            return name, "网站识别已关闭，可在偏好设置中开启"
+        if category == "游戏":
+            return name, "可以将应用手动归为游戏"
+        if self.period == "今日" and not snap["cats"]:
+            if snap.get("yesterday"):
+                return name, f"昨日共 {short_duration(snap['yesterday'])}，可切换到昨日查看"
+            if self._status == "paused":
+                return name, "点击左下角的「恢复记录」开始计时"
+            if category == "应用":
+                return name, "切换应用或到达保存间隔后，记录会出现在这里"
+            return name, "访问网页后，这里会按网站汇总使用时间"
+        return name, "试试其他日期或切换到本周"
+
+    def _empty_overview(self):
+        if self.period not in ("今日", "本周"):
+            return ("这个日期没有记录", "可以从日历选择其他日期，或返回今日查看当前进度。",
+                    "返回今日", lambda: self.set_period("今日"), "calendar")
+        if self._status in ("paused", "error"):
+            return ("当前未在记录", "重新开始后，新产生的记录会自动显示在这里。",
+                    "恢复记录", self._toggle_tracking, "play")
+        details = ["应用时长"]
+        if self.cfg.get("browser_site_tracking", True):
+            details.append("网站")
+        if self.cfg.get("store_window_titles", True):
+            details.append("窗口标题")
+        return ("记录只保存在这台电脑上", "当前记录" + "、".join(details) + "。你可以随时暂停或调整隐私设置。",
+                "查看偏好设置", lambda: self.show_page("settings"), "lock")
+
+    def _update_horizon(self, snap, start, end):
+        weekly = self.period == "本周"
+        key = (self.period, snap["revision"], end.replace(second=0, microsecond=0), self._status)
+        if key == getattr(self, "_comparison_key", None):
+            return
+        total = sum(item["seconds"] for item in snap["cats"].values())
+        detail = compare_usage(self.db, start, end, weekly=weekly, total=total)
+        if not detail:
+            if total:
+                if weekly:
+                    detail = f"本周已有 {len(snap['days'])} 天使用记录"
+                else:
+                    count = sum(bool(bucket) for bucket in snap["hours"])
+                    detail = f"已记录 {count} 个活跃时段"
+            elif self.period not in ("今日", "本周"):
+                detail = "这一天没有使用记录"
+            elif self._status in ("paused", "error"):
+                detail = "记录已暂停" if self._status == "paused" else "记录已中断"
+            else:
+                delay = short_duration(self.cfg["checkpoint_seconds"])
+                detail = f"切换窗口或使用约 {delay} 后，第一条记录就会出现"
+        caption = self.period if self.period in PERIODS else "当日"
+        welcome = not total and self.period in ("今日", "本周")
+        self.horizon.set_content(f"{caption}屏幕时间", duration_parts(total), detail, welcome=welcome)
+        self._comparison_key = key
+
+    def _refresh_home(self, snap):
+        self.overview.update_data(snap, self.period == "本周", self._empty_overview())
+        if snap["cats"]:
+            if not self._home_details.winfo_manager():
+                self._home_details.pack(fill="x")
+        else:
+            self._home_details.pack_forget()
+        apps, sites = snap["apps"], snap["sites"]
         app_total = sum(a["seconds"] for a in apps)
-        site_total = sum(s["seconds"] for s in sites)
-        suffix = "（含游戏）" if has_game else ""
-        self._card_total_labels["应用"].config(text=f"共 {fmt_minsec(app_total)}{suffix}")
-        self._card_total_labels["网站"].config(text=f"共 {fmt_minsec(site_total)}")
+        site_total = sum(site["seconds"] for site in sites)
+        suffix = " · 含游戏" if snap["by_category"]["游戏"] else ""
+        self.app_card.sync([self._process_item(a) for a in apps[:MAX_ROWS]], app_total,
+                           short_duration(app_total) + suffix if apps else "",
+                           self._empty_guide(snap, "应用"))
+        self.site_card.sync([self._site_item(site) for site in sites[:MAX_ROWS]], site_total,
+                            short_duration(site_total) if sites else "",
+                            self._empty_guide(snap, "网站"))
+        self._update_mini_cards(snap)
 
-        app_items = [self._process_item(a) for a in apps[:MAX_ROWS]] or self._empty_guide(hint_week=True)
-        site_items = [self._site_item(s) for s in sites[:MAX_ROWS]] or self._empty_guide(hint_week=True)
-        self._sync_card(self.app_card, "应用", app_items, app_total, theme.CARD_BG, theme.ACCENT)
-        self._sync_card(self.site_card, "网站", site_items, site_total,
-                        theme.ACCENT_LIGHTER, theme.ACCENT)
-        self._update_mini_cards(start, end, snapshot=snap)
-
-    def _update_mini_cards(self, start, end, snapshot=None):
-        snap = snapshot or self._period_snapshot(start, end)
+    def _update_mini_cards(self, snap):
         cats = snap["cats"]
         apps = snap["apps"]
         sites = snap["sites"]
@@ -453,8 +323,8 @@ class HomePageMixin:
         total_game = cats.get("游戏", {}).get("seconds", 0)
         total_site = cats.get("网站", {}).get("seconds", 0)
 
-        pure_apps = [a for a in apps if a["category"] == "应用"]
-        game_apps = [a for a in apps if a["category"] == "游戏"]
+        pure_apps = snap["by_category"]["应用"]
+        game_apps = snap["by_category"]["游戏"]
 
         def friendly(proc: str) -> str:
             return get_display_name(proc, self._exe_for_process(proc)) or proc
@@ -463,20 +333,20 @@ class HomePageMixin:
         top_pure_app = friendly(pure_apps[0]["process"]) if pure_apps else "--"
         top_game = friendly(game_apps[0]["process"]) if game_apps else "--"
         top_site = site_display(sites[0]) if sites else "--"
-        prefix = "今日" if self.period == "今日" else "本周"
+        prefix = self.period if self.period in PERIODS else "当日"
         ratio_label = f"占{prefix}比例"
 
         if self.filter == "全部":
             values = [
-                (fmt_minsec(total_all), f"{prefix}总时长"),
+                (short_duration(total_all), f"{prefix}总时长"),
                 (top_any_desktop, "最常用桌面程序"),
                 (top_site, "最常访问网站"),
-                (fmt_minsec(total_game), "游戏时长"),
+                (short_duration(total_game), "游戏时长"),
             ]
         elif self.filter == "网站":
             pct = f"{total_site / total_all * 100:.0f}%" if total_all > 0 else "--"
             values = [
-                (fmt_minsec(total_site), f"{prefix}网站时长"),
+                (short_duration(total_site), f"{prefix}网站时长"),
                 (top_site, "最常访问网站"),
                 (f"{len(sites)} 个", "访问站点（去重）"),
                 (pct, ratio_label),
@@ -484,7 +354,7 @@ class HomePageMixin:
         elif self.filter == "游戏":
             pct = f"{total_game / total_all * 100:.0f}%" if total_all > 0 else "--"
             values = [
-                (fmt_minsec(total_game), f"{prefix}游戏时长"),
+                (short_duration(total_game), f"{prefix}游戏时长"),
                 (top_game, "最常玩游戏"),
                 (f"{len(game_apps)} 个", "游戏数量（去重）"),
                 (pct, ratio_label),
@@ -492,21 +362,13 @@ class HomePageMixin:
         else:
             pct = f"{total_app / total_all * 100:.0f}%" if total_all > 0 else "--"
             values = [
-                (fmt_minsec(total_app), f"{prefix}纯应用时长"),
+                (short_duration(total_app), f"{prefix}应用时长"),
                 (top_pure_app, "最常用软件"),
                 (f"{len(pure_apps)} 个", "软件数量（去重）"),
                 (pct, ratio_label),
             ]
-        for (card, value_lbl, caption_lbl), (value, caption) in zip(
-                self.mini_cards, values, strict=False):
-            value_lbl.config(text=str(value))
-            caption_lbl.config(text=caption)
-            try:
-                need = max(value_lbl.winfo_reqwidth(), caption_lbl.winfo_reqwidth())
-                card.configure(width=max(theme.scale(240), need + theme.scale(28)))
-            except tk.TclError:
-                pass
-        try:
-            self.mini_row._relayout()
-        except Exception as exc:  # noqa: BLE001
-            self._log_error("ui", exc)
+        for (_, value_lbl, caption_lbl), (value, caption) in zip(self.mini_cards, values, strict=True):
+            value_lbl.value = str(value) if value != "--" else "—"
+            value_lbl.configure(text=value_lbl.value)
+            caption_lbl.configure(text=caption)
+            self._fit_metric(value_lbl)

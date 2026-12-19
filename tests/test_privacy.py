@@ -3,7 +3,12 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
+import pytest
+
+from tracker.browser import _domain_of
+from tracker.config import normalize_config
 from tracker.db import UsageDB
+from tracker.monitor import TrackingService
 from tracker.privacy import UrlPolicy, apply_retention
 
 # ---------- UrlPolicy ----------
@@ -104,3 +109,35 @@ def test_apply_retention_tolerates_bad_value(tmp_path):
     with UsageDB(tmp_path / "usage.db") as db:
         assert apply_retention(db, "abc") == 0
         assert apply_retention(db, None) == 0
+
+
+@pytest.mark.parametrize("full,strip,expected", [
+    (False, False, "https://example.org:123"),
+    (True, True, "https://example.org:123/docs"),
+    (True, False, "https://example.org:123/docs?q=1#page"),
+])
+def test_url_and_site_do_not_store_user_info(full, strip, expected):
+    url = "https://user:secret@example.org:123/docs?q=1#page"
+    assert _domain_of(url) == "example.org:123"
+    assert UrlPolicy(store_full_url=full, strip_query=strip).apply(url) == expected
+
+
+@pytest.mark.parametrize("category,url,site,expected", [
+    ("应用", "", "", ""),
+    ("网站", "", "私密文档", "网页"),
+    ("网站", "https://example.org/", "example.org", "example.org"),
+])
+def test_title_opt_out_removes_fallback_titles_before_storage(tmp_path, category, url, site, expected):
+    info = {"category": category, "process": "test.exe", "exe_path": "", "title": "私密文档",
+            "site_title": "私密文档", "site": site, "url": url}
+    cfg, problems = normalize_config({"store_window_titles": "off"})
+    assert not problems and not cfg["store_window_titles"]
+    with UsageDB(tmp_path / "test.db") as db:
+        service = TrackingService(db, cfg, fetch_info=lambda: info)
+        service.tick()
+        active = service.accumulator.current
+        assert active["title"] == ""
+        service.writer.write(active, active["start"] + timedelta(seconds=10))
+        saved = db.conn.execute("SELECT window_title, site FROM sessions").fetchall()
+    assert saved == [("", expected)]
+    assert info["title"] == "私密文档" and info["site"] == site

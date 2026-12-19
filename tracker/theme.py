@@ -1,70 +1,86 @@
-"""macOS 浅色原生风格配色与字体（全局唯一设计令牌）。"""
-# 背景与表面
-BG = "#F5F5F7"                # 主内容画布
-SIDEBAR_BG = "#E8E8ED"        # 侧边栏
-SIDEBAR_WIDTH = 160           # 侧边栏固定宽度（禁止自适应拉伸）
-CARD_BG = "#FFFFFF"           # 卡片
-# 卡片投影：12% 黑色微弱投影的近似分层色，无硬边框
-CARD_SHADOW = "#DCDCDC"
-CARD_SHADOW_HOVER = "#CFCFCF"
-# 主强调色：苹果系统蓝
-ACCENT = "#007AFF"
-ACCENT_HOVER = "#0069E3"      # 悬浮 -5%
-ACCENT_PRESSED = "#005AC7"    # 按下 -12%
-ACCENT_LIGHT = "#D8E4F6"      # 导航选中整块填充
-ACCENT_LIGHTER = "#EAF3FF"    # 浅蓝卡片底（网站卡）
-# 文字三层
-TEXT_TITLE = "#1D1D1F"        # 页面大标题
-TEXT = "#39393D"              # 普通正文
-SUB = "#86868B"               # 备注/次要小字
-# 控件
-TRACK_BG = "#ECECEC"          # 进度条轨道
-SECONDARY_BG = "#E9E9EB"      # 普通灰色按钮
-SECONDARY_HOVER = "#DFDFE2"
-SECONDARY_PRESSED = "#D5D5D9"
-# 圆角（全局固定）
-CARD_RADIUS = 16
-CONTROL_RADIUS = 6
+"""桌面端和导出报告共用的色彩、字号、间距。"""
+
+BG = "#F5F6FA"
+SIDEBAR_BG = "#FFFFFF"
+SIDEBAR_HOVER = "#F6F5FC"
+SIDEBAR_SUB = "#77788C"
+SIDEBAR_TEXT = "#50526A"
+SIDEBAR_WIDTH = 184
+CARD_BG = "#FFFFFF"
+BORDER = "#E6E7F0"
+DIVIDER = "#EFEFF5"
+ACCENT = "#6050D8"
+ACCENT_HOVER = "#5040C2"
+ACCENT_PRESSED = "#4434A6"
+ACCENT_LIGHT = "#EDEAFF"
+ACCENT_LIGHTER = "#F4F2FF"
+TEXT_TITLE = "#20213D"
+TEXT = "#393B55"
+SUB = "#6D7088"
+TRACK_BG = "#EFF0F6"
+SECONDARY_BG = "#EDEEF5"
+SECONDARY_HOVER = "#E1E2EF"
+SECONDARY_PRESSED = "#D7D7E9"
+POSITIVE = "#087D65"
+DANGER = "#B22D46"
+DANGER_BG = "#FFF0F3"
+CARD_RADIUS = 18
+CONTROL_RADIUS = 11
+PAGE_MARGIN = 26
+GAP = 14
+
 CATEGORY_META = {
-    "应用": ("📦", "#0A84FF"),
-    "游戏": ("🎮", "#AF52DE"),
-    "网站": ("🌐", "#34C759"),
-    "系统": ("⚙️", "#FF9F0A"),
+    "应用": ("apps", "#7762ED"),
+    "网站": ("web", "#22B7A2"),
+    "游戏": ("game", "#F47F8D"),
+    "系统": ("system", "#F6B554"),
 }
-MINI_CARDS = [
-    ("#E8F1FF", "#0066CC"),
-    ("#E5F6EC", "#248A3D"),
-    ("#F0E8FF", "#8944AB"),
-    ("#FFF2E5", "#C25E00"),
-]
+BADGES = {
+    "应用": ("#EFECFF", "#5945C6"),
+    "网站": ("#DFF7F2", "#0A7669"),
+    "游戏": ("#FFEAEF", "#BD3E5A"),
+    "系统": ("#FFF2DB", "#955312"),
+}
+MINI_CARDS = tuple(BADGES.values())
 _FONT_FAMILY = "Microsoft YaHei UI"
-_FONT_CANDIDATES = ("San Francisco", "SF Pro Text", "SF Pro Display",
-                    "Microsoft YaHei UI", "Microsoft YaHei")
+_FONT_CANDIDATES = ("Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "PingFang SC")
+_NUMBER_FAMILY = "Segoe UI"
 _SCALE = 1.0
+
 
 def font(size: int = 10, bold: bool = False):
     return (_FONT_FAMILY, size, "bold" if bold else "normal")
+
+
+def number(size: int, bold: bool = True):
+    return (_NUMBER_FAMILY, size, "bold" if bold else "normal")
+
 
 def set_scale(factor: float):
     global _SCALE
     _SCALE = factor if factor and factor > 0 else 1.0
 
-def scale(value) -> float:
-    return value * _SCALE
+
+def scale(value) -> int:
+    return round(value * _SCALE)
+
+
+def factor() -> float:
+    return _SCALE
+
 
 def init_font(root=None):
-    global _FONT_FAMILY
+    global _FONT_FAMILY, _NUMBER_FAMILY
+    import tkinter as tk
+    import tkinter.font as tkfont
+
+    if root is None:
+        root = tk._default_root
+    if root is None:
+        return
     try:
-        import tkinter.font as tkfont
-        if root is None:
-            import tkinter as tk
-            root = tk._default_root
-        if root is None:
-            return
         installed = set(tkfont.families(root))
-        for name in _FONT_CANDIDATES:
-            if name in installed:
-                _FONT_FAMILY = name
-                return
-    except Exception:
-        pass
+    except tk.TclError:
+        return
+    _FONT_FAMILY = next((name for name in _FONT_CANDIDATES if name in installed), "TkDefaultFont")
+    _NUMBER_FAMILY = "Segoe UI" if "Segoe UI" in installed else _FONT_FAMILY

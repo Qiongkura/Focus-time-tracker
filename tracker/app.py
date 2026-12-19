@@ -26,6 +26,7 @@ from pathlib import Path
 
 from . import theme, tray
 from .db import UsageDB
+from .monitor import get_foreground_info
 from .ui import (
     BackgroundMixin,
     CategoriesPageMixin,
@@ -84,22 +85,16 @@ class ScreenTimeApp(
         self.period = "今日"
         self.filter = "应用"
         self.current_page = "home"
-        self._rows_sig = {}
         self._card_rows = {}
-        self._card_heights = {}
-        self._card_widths = {}  # 最近一次成功布局的卡片宽度缓存（窗口未布局时兜底）
         self._card_widgets = {}  # card_key -> 卡片控件，窗口缩放时做轻量重排
-        self._card_payload = {}  # card_key -> 最近一次的数据，缩放时不必重新查库
-        self._card_bound = set()  # 已挂上 <Configure> 的 card_key，避免重复绑定
-        self._card_applied_width = {}  # card_key -> 已排布的行内容宽度（缩放短路用）
-        self._card_autosize = set()  # 高度跟随内容的卡片（分类页），首页卡片不在此列
+        self._period_cache = None
+        self._rendered_summary = None
         self._home_card_mode = None  # 首页双卡片布局模式：side / stack
         self._cat_card_mode = None  # 分类三卡布局模式：side / stack
         self._resize_timer = None  # 窗口缩放防抖定时器（布局收尾）
         self._content_timer = None  # 窗口缩放防抖定时器（内容宽度精确落位）
         self._refresh_timer = None  # 2 秒定时刷新循环
         self._boot_refresh_timer = None  # 启动后首次刷新
-        self._boot_warm_timer = None  # 启动后统计图预热
         self._hourly_timer = None  # 整点统计图刷新
         self._stats_redraw_timer = None  # 统计图防抖重绘
         self._records_chunk_timer = None  # 记录页分批流式构建定时器
@@ -107,20 +102,18 @@ class ScreenTimeApp(
         self._closing = False  # 关窗流程已开始：所有定时回调直接返回
         self._hidden_to_tray = False  # 隐藏到系统托盘期间暂停定时刷新与预览采样
         self._last_refresh_date = None  # 跨 0 点检测：上次刷新时的日期
-        self._card_total_labels = {}
-        self._period_btn_groups = []  # 跨页面同步的「今日/本周」切换按钮组
+        self._period_controls = []
+        self._calendar = None
+        self._status = None
         self._db_exe_cache = {}  # 历史进程名 -> 数据库中记录的 exe_path 缓存
-        self._records_dirty = True
-        self._stats_tick = 0
         self._minimized = False
         self._minimize_hint_shown = False
         self._tray_enabled = False
         self._tray_icon_path = None
         self._bg_proc = None
         # 前台窗口预览放后台线程，默认休眠；切到设置页时再激活，平时零开销
-        self._preview = ForegroundPreviewWorker()
+        self._preview = ForegroundPreviewWorker(fetch_info=self._preview_window)
         self._preview.set_active(False)
-        self._preview.start()
 
         self.root = tk.Tk()
         self.root.title("屏幕使用时间")
@@ -130,30 +123,36 @@ class ScreenTimeApp(
                        lambda e: self._on_root_resize() if e.widget is self.root else None)
         theme.init_font(self.root)
         self._dpi = self._setup_dpi()
-        self.root.geometry(f"{int(1200 * self._dpi)}x{int(780 * self._dpi)}")
-        self.root.minsize(int(760 * self._dpi), int(560 * self._dpi))
         self.root.configure(bg=theme.BG)
         set_icon_root(self.root)
 
         self._setup_styles()
         self._build_sidebar()
         self._build_pages()
+        self._bind_shortcuts()
+        self._preview.start()
         self._setup_tray()
         self._spawn_background()
-        self.show_page("home")
         if start_minimized and self._tray_enabled:
             self._hide_to_tray(silent=True)
-        else:
+        self.show_page("home")
+        if not self._hidden_to_tray:
             self._check_overlap_sessions()
-            # 延迟首次定时循环与统计预热，窗口先显示出来
+            # 延迟首次定时循环，图表在第一次打开统计页时再加载
             self._boot_refresh_timer = self.root.after(150, self._refresh_loop)
-            self._boot_warm_timer = self.root.after(500, self._warm_stats)
         self._schedule_hourly_stats()
+
+    def _preview_window(self):
+        """每次预览都读取当前设置，保存开关或修改排除列表后无需重建线程。"""
+        return get_foreground_info(
+            browser_site_tracking=self.cfg.get("browser_site_tracking", True),
+            exclude_processes=self.cfg.get("exclude_processes", ()),
+        )
 
 
 def run_app(db: UsageDB, cfg: dict, report_dir: Path, *, start_minimized: bool = False):
     # 单实例唤醒：若已有 GUI 常驻托盘，直接唤醒旧窗口并退出，避免多开窗口
-    if not start_minimized and tray.wake_existing_instance():
+    if tray.wake_existing_instance(silent=start_minimized):
         return
     app = ScreenTimeApp(db, cfg, report_dir, start_minimized=start_minimized)
     try:

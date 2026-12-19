@@ -198,3 +198,50 @@ def test_find_overlapping_respects_limit(tmp_path):
             db.add_session(base + offset, base + offset + timedelta(minutes=10),
                            process=f"p{i}.exe")
         assert len(db.find_overlapping_sessions(limit=2)) == 2
+
+
+def test_overlap_sweep_matches_pairwise_check_for_out_of_order_sessions(tmp_path):
+    base = datetime(2026, 1, 1)
+    intervals = [(25, 40), (0, 60), (5, 25), (60, 90), (25, 38), (10, 13), (9, 36)]
+    with _db(tmp_path) as db:
+        for i, (start, end) in enumerate(intervals, 1):
+            db.add_session(base + timedelta(seconds=start), base + timedelta(seconds=end),
+                           process=f"p{i}.exe")
+        for since in (0, 5, 17, 60):
+            expected = {(i, j) for i, (s1, e1) in enumerate(intervals, 1)
+                        for j, (s2, e2) in enumerate(intervals, 1)
+                        if i < j and min(s1, s2) >= since and s1 < e2 and s2 < e1}
+            pairs = db.find_overlapping_sessions(since=base + timedelta(seconds=since))
+            assert len(pairs) == len(expected)
+            assert {(p["a_id"], p["b_id"]) for p in pairs} == expected
+            assert all(p["a_process"] == f"p{p['a_id']}.exe" for p in pairs)
+        assert db.find_overlapping_sessions(limit=0) == []
+
+
+def test_game_backfill_evaluates_each_distinct_path_once(tmp_path, monkeypatch):
+    from tracker import games, overrides
+
+    base = datetime(2026, 1, 1)
+    with _db(tmp_path) as db:
+        calls = []
+
+        def classify(path, process, title=""):
+            calls.append((path, process))
+            return path == "game"
+
+        monkeypatch.setattr(games, "is_game", classify)
+        monkeypatch.setattr(overrides, "override_for", lambda name: None)
+        for path in ["game", "editor"] * 10:
+            db.add_session(base, base + timedelta(seconds=1), "Test.exe", exe_path=path)
+        db.add_session(base, base + timedelta(seconds=1), "Test.exe", category="网站")
+        db._backfill_games()
+        assert sorted(calls) == [("editor", "Test.exe"), ("game", "Test.exe")]
+        monkeypatch.setattr(overrides, "all_overrides", lambda: {"test.exe": "应用"})
+        db.apply_overrides()
+        end = base + timedelta(minutes=1)
+        assert db.total_seconds_between(base, end, "应用") == 20
+        calls.clear()
+        db.reclassify_process("TEST.exe")
+        assert sorted(calls) == [("editor", "Test.exe"), ("game", "Test.exe")]
+        assert db.total_seconds_between(base, end, "游戏") == 10
+        assert db.total_seconds_between(base, end, "网站") == 1

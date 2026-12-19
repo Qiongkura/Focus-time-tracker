@@ -6,12 +6,15 @@
 from __future__ import annotations
 
 import tkinter as tk
+import tkinter.font as tkfont
 
 from .. import theme
+from ..utils import ellipsize
+from ..utils import short_duration as short_duration
 
 
 def shorten(text: str, n: int) -> str:
-    """超长文本截断并加省略号，保证宽度 ``n`` 内可读。"""
+    """按字符数截断，保留已有模块导出。界面用 fit_text 按实测像素宽度排版。"""
     text = (text or "").strip()
     return text if len(text) <= n else text[: n - 1] + "…"
 
@@ -52,3 +55,14 @@ def wrap_to_area(label: tk.Label, area, reserve: int = 16) -> None:
     except tk.TclError:
         return
     _sync()
+
+
+def fit_text(widget, text, font, width):
+    """按实际字体宽度截断，不把中英文等宽处理。每个窗口复用字体度量。"""
+    root = widget.winfo_toplevel()
+    if not hasattr(root, "_measure_fonts"):
+        root._measure_fonts = {}
+    fonts = root._measure_fonts
+    if font not in fonts:
+        fonts[font] = tkfont.Font(root, font=font)
+    return ellipsize(text, width, fonts[font].measure)

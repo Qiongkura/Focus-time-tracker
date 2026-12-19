@@ -73,3 +73,40 @@ def fmt_minsec(seconds: float) -> str:
     if m:
         return f"{m}分钟{s}秒"
     return f"{s}秒"
+
+
+def short_duration(seconds: float) -> str:
+    """图表和紧凑列表使用的易读格式，省略为零的末尾单位。"""
+    if 0 < seconds < .5:
+        return "<1 秒"
+    hours, rem = divmod(round(seconds), 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours} 小时 {minutes} 分" if minutes else f"{hours} 小时"
+    if minutes:
+        return f"{minutes} 分 {secs} 秒" if secs else f"{minutes} 分钟"
+    return f"{secs} 秒"
+
+
+def ellipsize(text, max_width, measure):
+    """使用当前渲染器的实际字宽，按二分查找截断过长的标签。"""
+    if measure(text) <= max_width:
+        return text
+    left, right = 0, len(text)
+    while left < right:
+        mid = (left + right + 1) // 2
+        if measure(text[:mid] + "…") <= max_width:
+            left = mid
+        else:
+            right = mid - 1
+    return text[:left].rstrip() + "…"
+
+
+def chart_unit(buckets, hourly=False):
+    """选择柱图单位，避免短记录被显示成 0.0 小时。"""
+    peak = max((sum(bucket.values()) for bucket in buckets), default=0.0)
+    if 0 < peak < 60:
+        return 1, "秒"
+    if hourly or 0 < peak < 3600:
+        return 60, "分钟"
+    return 3600, "小时"

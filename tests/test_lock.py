@@ -192,3 +192,48 @@ def test_holder_alive_does_not_modify_lock_file(lock_path):
     lock.holder_alive()
     assert lock_path.exists()
     assert lock_path.read_text(encoding="utf-8") == before
+
+
+def test_stale_cleanup_does_not_delete_new_live_holder(lock_path):
+    observer = TrackingLock(path=lock_path)
+    _write_lock(lock_path, "999999999|0")
+    assert not observer.holder_alive()
+    owner = TrackingLock(path=lock_path)
+    assert owner.acquire()
+    try:
+        assert not observer.discard_stale()
+        observer.release()
+        assert owner.holder_alive()
+    finally:
+        owner.release()
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_simultaneous_claims_have_exactly_one_winner(lock_path, stale):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    if stale:
+        _write_lock(lock_path, "999999999|0")
+    barrier = threading.Barrier(8)
+
+    def claim(index):
+        lock = TrackingLock(path=lock_path)
+        barrier.wait(timeout=10)
+        return lock if lock.acquire() else None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        winners = [lock for lock in pool.map(claim, range(8)) if lock is not None]
+    assert len(winners) == 1
+    assert winners[0].holder_alive()
+    winners[0].release()
+    assert not lock_path.exists()
+
+
+def test_access_denied_does_not_steal_lock(lock_path, monkeypatch):
+    from tracker import lock as lock_module
+
+    _write_lock(lock_path, "4321|3456789")
+    monkeypatch.setattr(lock_module, "process_created_time", lambda pid: (True, 0))
+    assert not TrackingLock(path=lock_path).acquire()
+    assert lock_path.read_text(encoding="utf-8") == "4321|3456789"

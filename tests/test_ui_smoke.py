@@ -12,63 +12,85 @@
 """
 from __future__ import annotations
 
-import time
+from datetime import datetime, timedelta
 
 import pytest
 
-from tracker.config import DEFAULTS
-
-tk = pytest.importorskip("tkinter", reason="需要 tkinter")
-pytest.importorskip("matplotlib", reason="统计页需要 matplotlib")
-
-from tracker import app as app_module  # noqa: E402
-from tracker.db import UsageDB  # noqa: E402
-
 PAGES = ["home", "stats", "records", "categories", "settings"]
-
-# 同一进程里反复创建/销毁 Tk root 时，Windows 上偶尔会瞬时抛 TclError。
-# 这不是代码问题，重试一次即可；两次都失败才认定环境没有可用显示。
-_ROOT_ATTEMPTS = 2
-
-
-def _build_app(tmp_path):
-    db = UsageDB(tmp_path / "usage.db")
-    cfg = dict(DEFAULTS)
-    cfg["data_dir"] = str(tmp_path / "data")
-    return app_module.ScreenTimeApp(db, cfg, tmp_path / "reports")
-
-
-@pytest.fixture
-def gui_app(tmp_path, monkeypatch):
-    # 屏蔽有副作用的部分：不能真的起采集进程、不能装系统托盘
-    monkeypatch.setattr(app_module.ScreenTimeApp, "_spawn_background", lambda self: None)
-    monkeypatch.setattr(app_module.ScreenTimeApp, "_setup_tray", lambda self: None)
-
-    last_error = None
-    for attempt in range(_ROOT_ATTEMPTS):
-        try:
-            app = _build_app(tmp_path)
-            break
-        except tk.TclError as exc:
-            last_error = exc
-            if attempt + 1 < _ROOT_ATTEMPTS:
-                time.sleep(0.2)
-    else:
-        pytest.skip(f"无法创建 Tk 窗口：{last_error}")
-
-    try:
-        yield app
-    finally:
-        try:
-            app._preview.stop()
-            app.root.destroy()
-        except tk.TclError:
-            pass
 
 
 def test_window_constructs(gui_app):
     assert gui_app.root.winfo_exists()
     assert gui_app.current_page == "home"
+    assert gui_app._stats_figs is None
+    gui_app.root.after_cancel(gui_app._hourly_timer)
+    gui_app._on_hourly_stats()
+    assert gui_app._stats_figs is None
+
+
+def test_idle_refresh_and_card_replacement(gui_app, monkeypatch):
+    app = gui_app
+    calls = []
+    original = app._refresh_home
+
+    def refresh_home(snapshot):
+        calls.append(1)
+        original(snapshot)
+
+    monkeypatch.setattr(app, "_refresh_home", refresh_home)
+    app.refresh()
+    assert not calls
+    initial_row = app._card_rows["应用"][0]["row"]
+    now = datetime.now()
+    start = now - timedelta(days=1)
+    monkeypatch.setattr(app, "_period_start", lambda now: start)
+    app.db.add_session(start, start + timedelta(seconds=10), process="sample.exe")
+    app.refresh()
+    assert not initial_row.winfo_exists()
+    assert len(app._card_rows["应用"]) == 1
+    app.refresh()
+    assert len(calls) == 1
+    app.filter = "全部"
+    app.refresh()
+    assert len(calls) == 2
+    assert app.mini_cards[0][2].cget("text") == "今日总时长"
+
+
+def test_records_pagination_and_reclassification(gui_app, monkeypatch):
+    from tracker.ui.records_page import RECORDS_PER_PAGE
+
+    app = gui_app
+    start = datetime.now().replace(minute=0, second=0, microsecond=0) - timedelta(days=1)
+    monkeypatch.setattr(app, "_period_start", lambda now: start)
+    for i in range(RECORDS_PER_PAGE + 1):
+        t = start + timedelta(seconds=i * 10)
+        app.db.add_session(t, t + timedelta(seconds=8), process=f"p{i}.exe")
+
+    app.show_page("records")
+    app.root.update()
+    assert app._records_nav.winfo_ismapped()
+    assert len(app.records_inner.winfo_children()) == RECORDS_PER_PAGE
+    assert app._records_next.winfo_ismapped() and app._records_prev.winfo_ismapped()
+    assert app._records_prev._disabled and not app._records_next._disabled
+    first = app.records_inner.winfo_children()[0]
+    app._records_next.invoke()
+    assert app._records_page == 1
+    assert app._records_pending[0]["process"] == "p0.exe"
+    assert app._records_next._disabled and not app._records_prev._disabled
+    assert app.records_inner.winfo_children() == [first]
+    assert app._records_rows[0]["chip"].cget("text") == "应用"
+    with app.db.conn:
+        app.db.conn.execute("UPDATE sessions SET category='游戏' WHERE process='p0.exe'")
+    app.refresh()
+    assert app._records_pending[0]["category"] == "游戏"
+    assert app._records_rows[0]["chip"].cget("text") == "游戏"
+    app.set_period("本周")
+    assert app._records_page == 0
+    app.db.purge_all_sessions()
+    app.refresh()
+    assert not app._records_nav.winfo_manager()
+    assert app._records_pending == []
+    assert app.records_inner.winfo_children()[0].cget("text") == "暂无记录"
 
 
 @pytest.mark.parametrize("page", PAGES)
@@ -114,8 +136,8 @@ def test_shutdown_cancels_pending_timers(gui_app):
     app.shutdown()
 
     for name in ("_resize_timer", "_content_timer", "_refresh_timer",
-                 "_boot_refresh_timer", "_boot_warm_timer", "_hourly_timer",
-                 "_banner_timer", "_dialog_timer"):
+                 "_boot_refresh_timer", "_hourly_timer", "_stats_redraw_timer",
+                 "_records_chunk_timer", "_banner_timer", "_dialog_timer"):
         assert getattr(app, name, None) is None, f"{name} 没有取消"
     for area in list(_ALL_SCROLL_AREAS):
         assert area._sync_timer is None, "ScrollArea 的周期同步定时器没取消"

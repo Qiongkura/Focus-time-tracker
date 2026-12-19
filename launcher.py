@@ -1,74 +1,42 @@
-"""打包入口：双击 exe 直接打开 GUI（等价于 main.py dashboard，自动拉起后台采集）。
-
-带 start 参数时作为纯后台采集进程运行（由 GUI 内部自动拉起），两者通过
-tracking.lock 互斥，保证同时只有一个采集进程写库。
-支持 --minimized 参数开机静默驻留系统托盘。
-"""
+"""Windows 便携版入口。默认打开仪表盘，后台采集和离线报告共用命令行实现。"""
 from __future__ import annotations
 
 import sys
+import traceback
+from pathlib import Path
 
-from tracker.config import load_config, project_root
-from tracker.db import UsageDB
-from tracker.privacy import UrlPolicy, apply_retention
-
-
-def _setup_paths():
-    root = project_root()
-    cfg = load_config(root / "config.json")
-    data_dir = root / cfg["data_dir"]
-    report_dir = root / cfg["report_dir"]
-    data_dir.mkdir(parents=True, exist_ok=True)
-    report_dir.mkdir(parents=True, exist_ok=True)
-    return cfg, data_dir / "usage.db", report_dir
+from main import main as run_cli
 
 
-def _open_db(db_path, cfg) -> UsageDB:
-    """按配置打开数据库：URL 落库策略来自 config（见 tracker/privacy.py）。"""
-    return UsageDB(db_path, url_policy=UrlPolicy.from_config(cfg))
+def _report_failure(exc, dashboard):
+    """无控制台时保留最近一次致命错误。后台进程不弹出系统对话框。"""
+    log = Path(sys.executable).resolve().parent / "启动错误.log"
+    hint = ""
+    try:
+        log.write_text("".join(traceback.format_exception(exc)), encoding="utf-8")
+        hint = f"\n\n详细信息已写入\n{log}"
+    except OSError:
+        pass
+    if dashboard:
+        import ctypes
+
+        text = ("请将完整的程序文件夹解压到可写入的位置，检查数据目录和配置文件后重试。"
+                f"\n\n{exc}{hint}")
+        ctypes.windll.user32.MessageBoxW(None, text, "屏幕使用时间未能启动", 0x10)
 
 
 def main():
-    cfg, db_path, report_dir = _setup_paths()
     args = sys.argv[1:]
-
-    if args and args[0] == "start":
-        # 纯后台采集（exe 被 GUI 内部拉起的子进程模式）
-        from tracker.lock import LockError, TrackingLock
-        from tracker.monitor import run_tracking
-
-        lock = TrackingLock(cfg)
-        try:
-            acquired = lock.acquire()
-        except LockError as exc:
-            # fail-closed：锁不可用时宁可拒绝启动，也不要冒重复统计的风险
-            print(f"采集锁不可用，本次启动已取消：{exc}")
-            return
-        if not acquired:
-            print("已有采集会话在运行，本次启动已取消。")
-            return
-        try:
-            with _open_db(db_path, cfg) as db:
-                removed = apply_retention(db, cfg.get("retention_days", 0))
-                if removed:
-                    print(f"已按保留策略（{cfg.get('retention_days')} 天）"
-                          f"清理 {removed} 条历史记录")
-                run_tracking(db, cfg, stop_check=lock.stop_requested)
-        finally:
-            try:
-                lock.release()
-            except LockError as exc:
-                print(f"释放采集锁失败：{exc}")
-        return
-
-    # 默认：打开可视化界面（界面会自动拉起自身带 start 的后台采集子进程）
-    start_minimized = "--minimized" in args
-    import matplotlib
-    matplotlib.use("TkAgg")
-    from tracker.app import run_app
-
-    with _open_db(db_path, cfg) as db:
-        run_app(db, cfg, report_dir, start_minimized=start_minimized)
+    dashboard = not args or args[0] not in ("start", "stop", "report")
+    if dashboard:
+        args = ["dashboard", "--minimized"] if "--minimized" in args else ["dashboard"]
+    try:
+        run_cli(args)
+    except Exception as exc:
+        if not getattr(sys, "frozen", False):
+            raise
+        _report_failure(exc, dashboard)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

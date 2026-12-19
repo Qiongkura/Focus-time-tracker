@@ -8,6 +8,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import tkinter as tk
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from tkinter import messagebox
 
@@ -23,10 +24,16 @@ class BackgroundMixin:
     """后台采集进程的拉起/停止、托盘集成与启动期数据自检。"""
 
     # ---------- 后台采集子进程 ----------
+    def _tracking_active(self):
+        """已持有采集锁或正在拉起进程。启动期间避免重复启动。"""
+        proc = getattr(self, "_bg_proc", None)
+        return self._background_running() or (proc is not None and proc.poll() is None)
+
     def _spawn_background(self):
         """GUI 启动后自动拉起独立后台采集进程（start 模式；打包成 exe 后调用 exe 自身）。"""
-        if self._background_running():
+        if self._tracking_active():
             return
+        self._bg_spawn_error = False
         try:
             if getattr(sys, "frozen", False):
                 cmd = [sys.executable, "start"]
@@ -41,6 +48,7 @@ class BackgroundMixin:
             # pythonw 下 stdout 不可见，必须落日志才排查得到
             self._log_error("spawn_background", exc)
             self._bg_proc = None
+            self._bg_spawn_error = True
 
     def _stop_background_process(self):
         """优先通过停止信号让后台采集保存最后一段会话并正常释放锁，超时后再强杀兜底。"""
@@ -68,7 +76,29 @@ class BackgroundMixin:
     def _restart_background(self):
         """重启后台采集子进程（设置保存或排除列表变更后使新配置立即生效）。"""
         self._stop_background_process()
+        if self._background_running():
+            messagebox.showwarning("设置已保存", "旧的采集进程尚未退出。请暂停并重新开始记录，让新设置生效。",
+                                   parent=self.root)
+            return
         self._spawn_background()
+
+    @contextmanager
+    def _exclusive_history_change(self):
+        """先让采集器写完最后一个片段，维护期间禁止其他采集器启动。"""
+        resume = self._tracking_active()
+        if resume:
+            self._stop_background_process()
+        lock = TrackingLock(self.cfg)
+        try:
+            if not lock.acquire():
+                raise LockError("仍有进程在写入使用记录，请稍后重试。")
+            try:
+                yield
+            finally:
+                lock.release()
+        finally:
+            if resume:
+                self._spawn_background()
 
     # ---------- 系统托盘 ----------
     def _setup_tray(self):
@@ -84,7 +114,9 @@ class BackgroundMixin:
                 str(self._tray_icon_path),
                 on_open=lambda: self.root.after(0, self._restore_from_tray),
                 on_quit=lambda: self.root.after(0, self._quit_app),
-                tooltip="屏幕使用时间 · 使用时长记录",
+                on_toggle=lambda: self.root.after(0, self._toggle_tracking),
+                is_tracking=self._tracking_active,
+                tooltip="屏幕使用时间 · 右键暂停或恢复记录",
             )
         except Exception as exc:  # noqa: BLE001
             # pythonw 下 stdout 不可见，必须落日志才排查得到
@@ -101,11 +133,11 @@ class BackgroundMixin:
             self.root.lift()
             self.root.focus_force()
             self.root.title("屏幕使用时间")
-            if getattr(self, "current_page", "") == "settings" and hasattr(self, "_preview"):
+            if self.current_page == "settings" and not self.focus_view.visible:
                 self._preview.set_active(True)
             if getattr(self, "_refresh_timer", None) is None:
                 self._refresh_loop()
-            elif getattr(self, "current_page", "") == "stats":
+            if getattr(self, "current_page", "") == "stats":
                 self._schedule_stats_draw()
         except tk.TclError:
             pass

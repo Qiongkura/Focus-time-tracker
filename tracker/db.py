@@ -1,16 +1,17 @@
 """SQLite 存储：会话记录与聚合查询。"""
 from __future__ import annotations
 
-import csv
 import sqlite3
 import threading
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from .browser import BROWSER_PROCESSES
 from .config import project_root
+from .csv_export import write_csv
 from .privacy import UrlPolicy
-from .utils import clean_site_text, normalize_site_key
+from .summaries import SiteTotals, desktop_ranking, group_sessions, hourly_parts, summarize_period
 
 # schema 版本：改动 sessions 结构或分类回填逻辑时 +1。
 # 只有版本变化（首次建库 / 升级）才触发全量回填，见 _migrate。
@@ -52,6 +53,10 @@ CREATE INDEX IF NOT EXISTS idx_sessions_start_process ON sessions(start_time, pr
 _BROWSER_PROCESSES = tuple(sorted(BROWSER_PROCESSES))
 
 
+def _bounds(start: datetime, end: datetime) -> tuple[str, str]:
+    return start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")
+
+
 def _split_by_day(start: datetime, end: datetime):
     """跨天的会话按天拆分为多段。"""
     parts = []
@@ -63,6 +68,47 @@ def _split_by_day(start: datetime, end: datetime):
             parts.append((cur, seg_end))
         cur = seg_end
     return parts
+
+
+def _check_distinct_files(source: Path, target: Path) -> None:
+    if target.exists() and source.samefile(target):
+        raise ValueError("源文件和目标文件不能是同一个数据库")
+
+
+@contextmanager
+def _validated_backup(source: Path):
+    """校验与后续读取共用同一个只读快照，避免检查后源文件变化。"""
+    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as src:
+        src.execute("BEGIN")
+        # 兼容可由 _migrate 补充 category、site、url 的旧版库。
+        columns = {r[1] for r in src.execute("PRAGMA table_info(sessions)")}
+        required = {"id", "process", "exe_path", "window_title", "start_time", "end_time", "duration"}
+        if not required.issubset(columns):
+            raise ValueError("备份缺少必要的会话字段")
+        if src.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise ValueError("备份未通过 SQLite 完整性检查")
+        count = src.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+        yield src, columns, count
+
+
+def inspect_backup(source: Path) -> tuple[int, str, str]:
+    """供恢复确认框展示备份内的记录数和日期范围。恢复时另行校验。"""
+    with _validated_backup(Path(source)) as (src, _, count):
+        first, last = src.execute(
+            "SELECT MIN(start_time), MAX(start_time) FROM sessions"
+        ).fetchone()
+        return count, (first or "")[:10], (last or "")[:10]
+
+
+def restore_backup(source: Path, target: Path) -> int:
+    """离线恢复整个数据库，调用方负责在操作期间持有采集锁。"""
+    source, target = Path(source), Path(target)
+    _check_distinct_files(source, target)
+    with _validated_backup(source) as (src, _, count):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(target)) as dest:
+            src.backup(dest)
+        return count
 
 
 class UsageDB:
@@ -121,7 +167,7 @@ class UsageDB:
             _BROWSER_PROCESSES,
         )
         self._backfill_games()
-        self.apply_overrides()
+        self._apply_overrides()
         # 同时记下当前文件指纹：否则下次启动会误判为「规则变了」再全量跑一遍
         self._set_meta("classification_stamp", self._classification_stamp())
 
@@ -136,7 +182,7 @@ class UsageDB:
         if stamp == self._get_meta("classification_stamp", ""):
             return
         self._backfill_games()
-        self.apply_overrides()
+        self._apply_overrides()
         self._set_meta("classification_stamp", stamp)
 
     @staticmethod
@@ -182,66 +228,62 @@ class UsageDB:
         return self._get_meta_int("schema_version", 0)
 
     def _backfill_games(self):
-        """用游戏规则引擎回填旧数据：把能识别为游戏的“应用”会话改为“游戏”。"""
+        """游戏规则只依赖进程名和路径，每种组合只判定一次。"""
         from .games import is_game
 
-        rows = self.conn.execute(
-            "SELECT id, process, exe_path, window_title FROM sessions WHERE category='应用'"
+        pairs = self.conn.execute(
+            "SELECT DISTINCT process, exe_path FROM sessions WHERE category='应用'"
         ).fetchall()
-        game_ids = [r[0] for r in rows if is_game(r[2], r[1], r[3])]
-        for i in range(0, len(game_ids), 400):
-            chunk = game_ids[i:i + 400]
-            marks = ",".join("?" * len(chunk))
-            self.conn.execute(
-                f"UPDATE sessions SET category='游戏' WHERE id IN ({marks})", chunk
-            )
+        self.conn.executemany(
+            "UPDATE sessions SET category='游戏' "
+            "WHERE process=? AND exe_path=? AND category='应用'",
+            ((proc, path) for proc, path in pairs if is_game(path, proc)),
+        )
 
-    def apply_overrides(self):
-        """把手动分类覆盖应用到已有记录（只影响 应用/游戏 两类，网站/系统不动）。"""
+    def _apply_overrides(self):
         from .overrides import all_overrides
 
         overrides = all_overrides()
         if not overrides:
             return
-        with self._lock:
-            for process, category in overrides.items():
-                self.conn.execute(
-                    "UPDATE sessions SET category=? WHERE lower(process)=? "
-                    "AND category IN ('应用', '游戏')",
-                    (category, process),
-                )
-            self.conn.commit()
+        # 保留实际拼写以便 UPDATE 使用 process 索引，兼容同一进程不同大小写的记录。
+        names = self.conn.execute("SELECT DISTINCT process FROM sessions").fetchall()
+        self.conn.executemany(
+            "UPDATE sessions SET category=?1 WHERE process=?2 "
+            "AND category IN ('应用', '游戏') AND category<>?1",
+            ((overrides[name.lower()], name) for (name,) in names if name.lower() in overrides),
+        )
+
+    def apply_overrides(self):
+        """手动改判已有记录，网站/系统不动。迁移时由外层事务统一提交。"""
+        with self._lock, self.conn:
+            self._apply_overrides()
 
     def reclassify_process(self, process: str):
-        """清除手动覆盖后，按规则引擎重新判定某进程已有记录的 应用/游戏 分类。"""
+        """清除手动覆盖后按路径重新判定，避免按会话 ID 拼接超长 IN 列表。"""
         from .games import is_game
         from .overrides import override_for
 
         name = (process or "").strip().lower()
         if not name or override_for(process):
             return
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT id, exe_path, window_title FROM sessions "
+        with self._lock, self.conn:
+            pairs = self.conn.execute(
+                "SELECT DISTINCT process, exe_path FROM sessions "
                 "WHERE lower(process)=? AND category IN ('应用', '游戏')",
                 (name,),
             ).fetchall()
-            game_ids = [r[0] for r in rows if is_game(r[1], process, r[2])]
-            app_ids = [r[0] for r in rows if not is_game(r[1], process, r[2])]
-            for ids, category in ((game_ids, "游戏"), (app_ids, "应用")):
-                if ids:
-                    marks = ",".join("?" * len(ids))
-                    self.conn.execute(
-                        f"UPDATE sessions SET category=? WHERE id IN ({marks})",
-                        [category] + ids,
-                    )
-            self.conn.commit()
+            self.conn.executemany(
+                "UPDATE sessions SET category=?1 WHERE process=?2 AND exe_path=?3 "
+                "AND category IN ('应用', '游戏') AND category<>?1",
+                (("游戏" if is_game(path, proc) else "应用", proc, path) for proc, path in pairs),
+            )
 
     def add_session(self, start: datetime, end: datetime, process: str, exe_path: str = "",
                     title: str = "", category: str = "应用", site: str = "", url: str = "") -> None:
         # URL 按策略清洗后再落库（默认剥离 query 与 fragment）
         url = self.url_policy.apply(url)
-        with self._lock:
+        with self._lock, self.conn:
             for s, e in _split_by_day(start, end):
                 duration = (e - s).total_seconds()
                 if duration <= 0:
@@ -253,7 +295,6 @@ class UsageDB:
                      url or "", s.isoformat(timespec="seconds"), e.isoformat(timespec="seconds"),
                      round(duration, 3)),
                 )
-            self.conn.commit()
 
     def summary_between(self, start: datetime, end: datetime):
         """按进程聚合 [start, end) 区间的总时长（CLI 报告用）。"""
@@ -262,7 +303,7 @@ class UsageDB:
                 "SELECT process, SUM(duration) AS total FROM sessions "
                 "WHERE start_time >= ? AND start_time < ? "
                 "GROUP BY process ORDER BY total DESC",
-                (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
+                _bounds(start, end),
             ).fetchall()
         return [{"process": r[0], "seconds": r[1]} for r in rows]
 
@@ -279,59 +320,50 @@ class UsageDB:
                 "SELECT process, category, SUM(duration) AS total FROM sessions "
                 "WHERE start_time >= ? AND start_time < ? AND category IN ('应用', '游戏') "
                 "GROUP BY process, category",
-                (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
+                _bounds(start, end),
             ).fetchall()
 
-        agg: dict[str, dict] = {}
-        for process, category, total in rows:
-            item = agg.setdefault(process, {"process": process, "category": category,
-                                            "seconds": 0.0, "_top": -1.0})
-            item["seconds"] += total
-            if total > item["_top"]:
-                item["category"] = category
-                item["_top"] = total
-
-        result = sorted(agg.values(), key=lambda x: x["seconds"], reverse=True)
-        for item in result:
-            del item["_top"]
-        return result
+        return desktop_ranking(rows)
 
     def sites_summary_between(self, start: datetime, end: datetime):
-        """网站按站点聚合，显示最新的页面标题。"""
+        """网站按站点聚合，显示最新的非空页面标题。"""
+        sites = SiteTotals()
         with self._lock:
             rows = self.conn.execute(
-                "SELECT site, window_title, url, start_time, duration FROM sessions "
+                "SELECT site, window_title, url, duration FROM sessions "
                 "WHERE start_time >= ? AND start_time < ? AND category='网站' AND site <> '' "
-                "ORDER BY start_time DESC",
-                (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
-            ).fetchall()
-        agg: dict[str, dict] = {}
-        for site, title, url, _, duration in rows:
-            # 用清洗后的站点 key 分组：忽略“和另外 N 个页面”、浏览器后缀、
-            # www. 前缀、URL 路径等，同一个网站只算一条
-            key = normalize_site_key(site) or "网页"
-            item = agg.setdefault(
-                key, {"site": "", "seconds": 0.0, "count": 0,
-                      "title": "", "url": "", "_has_title": False,
-                      "_has_domain": False})
-            item["seconds"] += duration
-            item["count"] += 1
-            if title and not item["_has_title"]:
-                item["title"] = clean_site_text(title) or title
-                item["url"] = url or item["url"]
-                item["_has_title"] = True
-            # 展示名优先用域名形式（含点、无空格），比标题兜底干净
-            if not item["_has_domain"] and site and "." in site and " " not in site:
-                d = site.split("/", 1)[0].split("?", 1)[0]
-                if d.startswith("www."):
-                    d = d[4:]
-                item["site"] = d
-                item["_has_domain"] = True
-            if not item["site"]:
-                item["site"] = clean_site_text(site) or site
-        result = [v for k, v in agg.items()]
-        result.sort(key=lambda x: x["seconds"], reverse=True)
-        return result
+                "ORDER BY start_time DESC, id DESC",
+                _bounds(start, end),
+            )
+            for row in rows:
+                sites.add(*row)
+        return sites.ranking()
+
+    def period_revision(self, start: datetime, end: datetime) -> tuple:
+        """仅在同一连接上比较。外部提交、本地写入或时间窗跨过一条记录时失效。"""
+        bounds = _bounds(start, end)
+        with self._lock:
+            # data_version 不包含本连接的写入。最新时间点用索引定位，处理同秒
+            # 写入的会话在下一次刷新才进入 [start, end) 的情况，也能应对时钟回拨。
+            external = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            latest = self.conn.execute(
+                "SELECT MAX(start_time) FROM sessions WHERE start_time >= ? AND start_time < ?",
+                bounds,
+            ).fetchone()[0]
+            return bounds[0], external, self.conn.total_changes, latest
+
+    def period_summary_between(self, start: datetime, end: datetime) -> dict:
+        """一次有序扫描生成当前时间窗的所有概览，不传输桌面程序的标题和 URL。"""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT category, process, site, "
+                "CASE WHEN category='网站' THEN window_title END, "
+                "CASE WHEN category='网站' THEN url END, duration, start_time "
+                "FROM sessions WHERE start_time >= ? AND start_time < ? "
+                "ORDER BY start_time DESC, id DESC",
+                _bounds(start, end),
+            )
+            return summarize_period(rows, include_hours=end - start <= timedelta(days=1))
 
     def category_summary_between(self, start: datetime, end: datetime):
         """按分类聚合：{分类: {"seconds": …, "count": …}}。"""
@@ -339,7 +371,7 @@ class UsageDB:
             rows = self.conn.execute(
                 "SELECT category, SUM(duration), COUNT(*) FROM sessions "
                 "WHERE start_time >= ? AND start_time < ? GROUP BY category",
-                (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
+                _bounds(start, end),
             ).fetchall()
         return {r[0]: {"seconds": r[1], "count": r[2]} for r in rows}
 
@@ -349,15 +381,69 @@ class UsageDB:
                 row = self.conn.execute(
                     "SELECT COALESCE(SUM(duration), 0) FROM sessions "
                     "WHERE start_time >= ? AND start_time < ? AND category = ?",
-                    (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds"), category),
+                    (*_bounds(start, end), category),
                 ).fetchone()
             else:
                 row = self.conn.execute(
                     "SELECT COALESCE(SUM(duration), 0) FROM sessions "
                     "WHERE start_time >= ? AND start_time < ?",
-                    (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
+                    _bounds(start, end),
                 ).fetchone()
         return row[0]
+
+    def elapsed_seconds_between(self, start: datetime, end: datetime) -> float:
+        """累计与 [start, end) 重合的时长，截止时刻之后的片段不参与同期对比。"""
+        if end <= start:
+            return 0.0
+        # 会话入库已按天拆分，最早只需查询起始日零点。完整片段直接累加原始
+        # 时长，仅在边界处计算重叠。与 SQLite 一致，按本地墙钟计算，不做时区转换。
+        epoch = datetime(1970, 1, 1)
+        params = {
+            "midnight": start.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
+            "start": start.isoformat(), "end": end.isoformat(),
+            "last_second": end.isoformat(timespec="seconds"),
+            "lower": (start - epoch).total_seconds(), "upper": (end - epoch).total_seconds(),
+        }
+        with self._lock:
+            row = self.conn.execute("""
+                SELECT COALESCE(SUM(CASE
+                    WHEN start_time >= :start AND end_time < :last_second THEN duration
+                    ELSE MAX(0, MIN(duration, :upper - strftime('%s', start_time))
+                              - MAX(0, :lower - strftime('%s', start_time)))
+                END), 0)
+                FROM sessions WHERE start_time >= :midnight AND start_time < :end
+            """, params).fetchone()
+        return round(row[0], 3)
+
+    def report_breakdown(self, start: datetime, end: datetime, *, hourly: bool):
+        """报告的分类与进程图共用同一份时间窗，不读取标题、网址或程序路径。"""
+        count = 24 if hourly else (end.date() - start.date()).days + 1
+        # 历史日报用 time.max 截止，保留微秒以纳入 23:59:59 开始的记录。
+        bounds = (start.isoformat(timespec="seconds"), end.isoformat())
+        categories = [{} for _ in range(count)]
+        processes = [{} for _ in range(count)]
+
+        def add(i, category, process, seconds):
+            cats, apps = categories[i], processes[i]
+            cats[category] = cats.get(category, 0.0) + seconds
+            apps[process] = apps.get(process, 0.0) + seconds
+
+        with self._lock:
+            if hourly:
+                rows = self.conn.execute(
+                    "SELECT category, process, start_time, duration FROM sessions "
+                    "WHERE start_time >= ? AND start_time < ?", bounds)
+                for category, process, stamp, duration in rows:
+                    for hour, part in hourly_parts(datetime.fromisoformat(stamp), duration):
+                        add(hour.hour, category, process, part)
+            else:
+                rows = self.conn.execute(
+                    "SELECT category, process, date(start_time) AS d, SUM(duration) FROM sessions "
+                    "WHERE start_time >= ? AND start_time < ? GROUP BY d, category, process", bounds)
+                for category, process, stamp, duration in rows:
+                    day = datetime.fromisoformat(stamp).date()
+                    add((day - start.date()).days, category, process, duration)
+        return categories, processes
 
     def daily_breakdown(self, days: int):
         """返回 {日期: {进程: 秒数}}（CLI 报告用）。"""
@@ -375,18 +461,21 @@ class UsageDB:
         return out
 
     def daily_category_totals(self, days: int):
-        """返回 {日期: {分类: 秒数}}。"""
-        start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
+        now = datetime.now()
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
+        return self.daily_categories_between(start, now)
+
+    def daily_categories_between(self, start: datetime, end: datetime):
+        """返回指定区间内的 {日期: {分类: 秒数}}。"""
         with self._lock:
             rows = self.conn.execute(
                 "SELECT date(start_time) AS d, category, SUM(duration) AS total FROM sessions "
-                "WHERE start_time >= ? GROUP BY d, category",
-                (start.isoformat(timespec="seconds"),),
+                "WHERE start_time >= ? AND start_time < ? GROUP BY d, category",
+                _bounds(start, end),
             ).fetchall()
         out: dict[str, dict[str, float]] = {}
-        for d, category, total in rows:
-            day = out.setdefault(d, {})
-            day[category] = day.get(category, 0.0) + total
+        for day, category, total in rows:
+            out.setdefault(day, {})[category] = total
         return out
 
     def recent_sessions_between(self, start: datetime, end: datetime, limit: int = 300):
@@ -395,7 +484,7 @@ class UsageDB:
                 "SELECT process, window_title, site, url, category, start_time, end_time, duration "
                 "FROM sessions WHERE start_time >= ? AND start_time < ? "
                 "ORDER BY start_time DESC LIMIT ?",
-                (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds"), limit),
+                (*_bounds(start, end), limit),
             ).fetchall()
         return [
             {
@@ -404,6 +493,33 @@ class UsageDB:
             }
             for r in rows
         ]
+
+    def grouped_sessions_between(self, start: datetime, end: datetime) -> list[dict]:
+        """先合并全部切片再分页，避免把超过原始行数上限的会话静默截掉。"""
+        with self._lock, closing(self.conn.cursor()) as cursor:
+            cursor.row_factory = sqlite3.Row
+            cursor.execute(
+                "SELECT process, window_title AS title, site, category, start_time AS start, "
+                "end_time AS end, duration FROM sessions WHERE start_time >= ? AND start_time < ? "
+                "ORDER BY start_time DESC, id DESC",
+                _bounds(start, end),
+            )
+            return group_sessions(cursor, end)
+
+    def hourly_usage_between(self, start: datetime, end: datetime) -> list[dict]:
+        """统计图与详细记录共用按小时切段的规则。"""
+        buckets = [{} for _ in range(24)]
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT category, start_time, duration FROM sessions "
+                "WHERE start_time >= ? AND start_time < ?",
+                _bounds(start, end),
+            )
+            for category, stamp, duration in rows:
+                for hour, seconds in hourly_parts(datetime.fromisoformat(stamp), duration):
+                    bucket = buckets[hour.hour]
+                    bucket[category] = bucket.get(category, 0.0) + seconds
+        return buckets
 
     def latest_exe_path(self, process: str) -> str:
         """从历史会话中查找某进程最近一次非空的 exe_path（线程安全）。"""
@@ -419,12 +535,12 @@ class UsageDB:
 
     def sessions_signature_between(self, start: datetime,
                                    end: datetime) -> tuple[int, int, float]:
-        """返回指定区间会话的数据指纹（行数、最大 id、总时长），供详细记录页跳过无变化重建。"""
+        """返回指定区间会话的数据指纹（行数、最大 id、总时长），用于统计检查。"""
         with self._lock:
             row = self.conn.execute(
                 "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(SUM(duration), 0) "
                 "FROM sessions WHERE start_time >= ? AND start_time < ?",
-                (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
+                _bounds(start, end),
             ).fetchone()
         return (int(row[0]), int(row[1]), float(row[2]))
 
@@ -435,31 +551,71 @@ class UsageDB:
             return self.conn.execute(
                 "SELECT category, start_time, end_time FROM sessions "
                 "WHERE start_time >= ? AND start_time < ?",
-                (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
+                _bounds(start, end),
             ).fetchall()
 
     def export_sessions_csv(self, start: datetime, end: datetime, out_path: Path) -> int:
         """导出指定时间区间的会话明细为 UTF-8-BOM CSV（Excel 直接打开不乱码），返回导出行数。"""
-        out_path = Path(out_path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT start_time, end_time, duration, category, process, site, "
-                "window_title, url, exe_path "
-                "FROM sessions WHERE start_time >= ? AND start_time < ? "
-                "ORDER BY start_time DESC",
-                (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
-            ).fetchall()
-        with open(out_path, "w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                "开始时间", "结束时间", "时长(秒)", "分类",
-                "进程", "站点", "窗口标题", "URL", "程序路径",
-            ])
-            writer.writerows(rows)
-        return len(rows)
+        _check_distinct_files(self.db_path, Path(out_path))
+        sql = (
+            "SELECT start_time, end_time, duration, category, process, site, "
+            "window_title, url, exe_path FROM sessions "
+            "WHERE start_time >= ? AND start_time < ? ORDER BY start_time DESC, id DESC"
+        )
+        params = _bounds(start, end)
+        header = ("开始时间", "结束时间", "时长(秒)", "分类", "进程", "站点", "窗口标题", "URL", "程序路径")
+        with self._lock, closing(self.conn.execute(sql, params)) as rows:
+            return write_csv(out_path, header, rows)
 
     # ---------- 数据保留与维护 ----------
+
+    def backup_to(self, target: Path) -> None:
+        """通过 SQLite 在线备份 API 读取已提交的数据（包含 WAL）。"""
+        target = Path(target)
+        _check_distinct_files(self.db_path, target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock, closing(sqlite3.connect(target)) as dest:
+            self.conn.backup(dest)
+
+    def restore_history(self, source: Path, safety_copy: Path) -> int:
+        """在线替换会话记录，不导入外部表结构或触发器。调用方须先暂停采集。
+
+        自动备份成功后才开始事务。读到无效记录或写入失败时，整次替换回滚。
+        """
+        source, safety_copy = Path(source), Path(safety_copy)
+        _check_distinct_files(self.db_path, source)
+        _check_distinct_files(self.db_path, safety_copy)
+        fields = ("process", "exe_path", "window_title", "category", "site", "url",
+                  "start_time", "end_time", "duration")
+        defaults = {"category": "'应用'", "site": "''", "url": "''"}
+        with _validated_backup(source) as (src, columns, count):
+            select = ", ".join(k if k in columns else defaults[k] for k in fields)
+
+            def records():
+                for row in src.execute(f"SELECT {select} FROM sessions ORDER BY id"):
+                    if not all(isinstance(value, str) for value in row[:-1]):
+                        raise ValueError("备份含有无效的文本字段")
+                    start, end = (datetime.fromisoformat(t) for t in row[-3:-1])
+                    seconds = row[-1]
+                    if (end < start or not isinstance(seconds, (float, int))
+                            or not 0 <= seconds <= 86400):
+                        raise ValueError("备份含有无效的时间或时长")
+                    yield row
+
+            safety_copy.parent.mkdir(parents=True, exist_ok=True)
+            with self._lock:
+                # 独占创建，防止覆盖手工备份或用户误选的源文件。
+                safety_copy.touch(exist_ok=False)
+                with closing(sqlite3.connect(safety_copy)) as dest:
+                    self.conn.backup(dest)
+                with self.conn:
+                    self.conn.execute("DELETE FROM sessions")
+                    self.conn.executemany(
+                        f"INSERT INTO sessions ({', '.join(fields)}) VALUES (?,?,?,?,?,?,?,?,?)",
+                        records(),
+                    )
+                    self._apply_overrides()
+            return count
 
     def count_sessions(self) -> int:
         with self._lock:
@@ -498,30 +654,36 @@ class UsageDB:
 
     def find_overlapping_sessions(self, since: datetime | None = None,
                                   limit: int = 20) -> list[dict]:
-        """查找时间上互相重叠的会话对（重复统计的迹象）。
+        """按开始时间扫描，只保留尚未结束的会话，遇到足够多的重叠对就停止。
 
-        原实现是无条件的全表自连接（``a JOIN b ON a.id < b.id``），数据量
-        上来后接近 O(n²)。这里支持按时间范围先筛候选、并限制返回条数，
-        默认只看最近一段时间的记录。
+        每个旧会话要么到期移除，要么与当前会话重叠。借助 start_time 索引，
+        扫描成本与读到的行数及实际输出的重叠对数成正比。
         """
-        params: list = []
-        where = ""
+        if limit == 0:
+            return []
+        sql = "SELECT id, process, start_time, end_time FROM sessions"
+        params = ()
         if since is not None:
-            stamp = since.isoformat(timespec="seconds")
-            where = "WHERE a.start_time >= ? AND b.start_time >= ?"
-            params = [stamp, stamp]
-        sql = (
-            "SELECT a.id, b.id, a.process, b.process, a.start_time, a.end_time, "
-            "b.start_time, b.end_time "
-            "FROM sessions a JOIN sessions b ON a.id < b.id "
-            "AND a.start_time < b.end_time AND b.start_time < a.end_time "
-            f"{where} LIMIT ?"
-        )
-        params.append(int(limit))
-        with self._lock:
-            rows = self.conn.execute(sql, params).fetchall()
-        return [
-            {"a_id": r[0], "b_id": r[1], "a_process": r[2], "b_process": r[3],
-             "a_start": r[4], "a_end": r[5], "b_start": r[6], "b_end": r[7]}
-            for r in rows
-        ]
+            sql += " WHERE start_time >= ?"
+            params = (since.isoformat(timespec="seconds"),)
+        sql += " ORDER BY start_time, id"
+
+        active = []
+        pairs = []
+        with self._lock, closing(self.conn.execute(sql, params)) as rows:
+            for row in rows:
+                start, end = row[2:]
+                if end <= start:
+                    continue
+                active = [prev for prev in active if prev[3] > start]
+                for prev in active:
+                    # 保持原有 a_id < b_id 约定，导入的记录不一定按时间顺序插入。
+                    a, b = (prev, row) if prev[0] < row[0] else (row, prev)
+                    pairs.append({
+                        "a_id": a[0], "b_id": b[0], "a_process": a[1], "b_process": b[1],
+                        "a_start": a[2], "a_end": a[3], "b_start": b[2], "b_end": b[3],
+                    })
+                    if len(pairs) == limit:
+                        return pairs
+                active.append(row)
+        return pairs

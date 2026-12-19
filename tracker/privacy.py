@@ -36,21 +36,24 @@ class UrlPolicy:
         url = (url or "").strip()
         if not url:
             return ""
-        if self.store_full_url and not self.strip_query:
-            return url
-
         try:
             parts = urlsplit(url)
         except ValueError:
-            return url if self.store_full_url else ""
+            return ""
 
         if not parts.scheme or not parts.netloc:
             # 不是标准 URL（可能是标题兜底），按 store_full_url 决定去留
             return url if self.store_full_url else ""
 
+        # 用户信息属于认证材料，即使选择保存路径和查询参数也不落库。
+        host = parts.netloc.rsplit("@", 1)[-1]
+        if not host:
+            return ""
         if not self.store_full_url:
-            return f"{parts.scheme}://{parts.netloc}"
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+            return f"{parts.scheme}://{host}"
+        query = "" if self.strip_query else parts.query
+        fragment = "" if self.strip_query else parts.fragment
+        return urlunsplit((parts.scheme, host, parts.path, query, fragment))
 
 
 def apply_retention(db, retention_days: int) -> int:

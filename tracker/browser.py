@@ -84,7 +84,7 @@ def _normalize(text: str) -> str:
 
 def _domain_of(url: str) -> str:
     try:
-        host = urlparse(url).netloc.lower()
+        host = urlparse(url).netloc.rsplit("@", 1)[-1].lower()
         return host[4:] if host.startswith("www.") else host
     except Exception:
         return ""

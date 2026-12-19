@@ -124,11 +124,14 @@ def test_graceful_stop_flushes_session_and_releases_lock(tmp_path):
         "cfg = {'poll_interval_seconds': 0.1, 'min_session_seconds': 0, 'checkpoint_seconds': 3600}",
         "info = {'process': 'code.exe', 'exe_path': '', 'title': 'work',",
         "        'category': '应用', 'site': '', 'site_title': '', 'url': ''}",
-        "print('READY', flush=True)",
         "try:",
         f"    with UsageDB(Path(r'{db_path}')) as db:",
-        "        TrackingService(db, cfg, fetch_info=lambda: info,",
-        "                        stop_check=lock.stop_requested).run()",
+        "        service = TrackingService(db, cfg, fetch_info=lambda: info,",
+        "                                  stop_check=lock.stop_requested)",
+        "        service.tick()",
+        "        assert service.accumulator.current is not None",
+        "        print('READY', flush=True)",
+        "        service.run()",
         "finally:",
         "    lock.release()",
     ])
@@ -259,8 +262,12 @@ def test_gui_chips_closure_and_mini_card_distinct_counts(tmp_path, monkeypatch):
 
     monkeypatch.setattr(app_module.ScreenTimeApp, "_spawn_background", lambda self: None)
     monkeypatch.setattr(app_module.ScreenTimeApp, "_setup_tray", lambda self: None)
+    monkeypatch.setattr(app_module.ScreenTimeApp, "_preview_window", lambda self: None)
 
     now = datetime.now().replace(minute=0, second=0, microsecond=0)
+    # 午夜运行测试时，前 20 分钟属于昨天。固定查询窗口以独立验证去重逻辑。
+    monkeypatch.setattr(app_module.ScreenTimeApp, "_period_start",
+                        lambda self, current: now - timedelta(hours=1))
     db = UsageDB(tmp_path / "usage.db")
     # 同一个软件分 3 段写入，软件去重数量必须是 1 个（而非旧版的 3 个切片）
     for i in range(3):
